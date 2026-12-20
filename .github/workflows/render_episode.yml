@@ -1,0 +1,14 @@
+name:Render Episode
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  run_pipeline:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Webhook
+        run: |
+          echo "تم بدء التشغيل"
