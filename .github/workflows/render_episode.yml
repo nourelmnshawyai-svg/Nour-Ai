@@ -40,7 +40,9 @@ jobs:
       - name: Install FFmpeg, Cairo Arabic Font & edge-tts
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-cairo fontconfig python3-pip
+          sudo apt-get install -y ffmpeg fonts-noto-core fontconfig python3-pip curl
+          sudo mkdir -p /usr/share/fonts/truetype/cairo
+          sudo curl -sL "https://raw.githubusercontent.com/google/fonts/main/ofl/cairo/Cairo%5Bslnt%2Cwght%5D.ttf" -o /usr/share/fonts/truetype/cairo/Cairo.ttf || true
           pip install --break-system-packages edge-tts
           fc-cache -fv
 
@@ -135,7 +137,7 @@ jobs:
                   vf_zoom = (
                       "scale=1080:1920:force_original_aspect_ratio=increase,"
                       "crop=1080:1920,"
-                      f"zoompan=z='min(zoom+0.0008,1.15)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(iw/zoom/2)':s=1080x1920:fps={fps},"
+                      f"zoompan=z='min(zoom+0.0008,1.15)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps={fps},"
                       "format=yuv420p"
                   )
                   run(["ffmpeg", "-y", "-loop", "1", "-i", str(img), "-t", str(clip_len),
