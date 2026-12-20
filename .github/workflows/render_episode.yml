@@ -37,16 +37,16 @@ jobs:
   render-and-send:
     runs-on: ubuntu-latest
     steps:
-      - name: Install FFmpeg, Cairo Arabic Font & edge-tts
+      - name: Install FFmpeg, Cairo Arabic Font, edge-tts & gTTS
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg fonts-noto-core fontconfig python3-pip curl
           sudo mkdir -p /usr/share/fonts/truetype/cairo
           sudo curl -sL "https://raw.githubusercontent.com/google/fonts/main/ofl/cairo/Cairo%5Bslnt%2Cwght%5D.ttf" -o /usr/share/fonts/truetype/cairo/Cairo.ttf || true
-          pip install --break-system-packages edge-tts
+          pip install --break-system-packages edge-tts gTTS
           fc-cache -fv
 
-      - name: Render 2-minute episode (Unsplash Zoom + Egyptian TTS + Cairo Subs)
+      - name: Render 2-minute episode (Unsplash Zoom + Arabic TTS + Cairo Subs)
         env:
           UNSPLASH_KEY: ${{ secrets.UNSPLASH_ACCESS_KEY || secrets.PEXELS_API_KEY }}
           EP_NUM: ${{ inputs.episode_number }}
@@ -55,7 +55,7 @@ jobs:
           QUERIES_B64: ${{ inputs.stock_queries_b64 }}
         run: |
           python3 - << 'PYEOF'
-          import base64, json, os, random, subprocess, urllib.parse, urllib.request
+          import base64, json, os, random, re, subprocess, time, urllib.parse, urllib.request
           from pathlib import Path
 
           def run(cmd):
@@ -66,6 +66,52 @@ jobs:
                   ["ffprobe", "-v", "error", "-show_entries", "format=duration",
                    "-of", "default=noprint_wrappers=1:nokey=1", path], text=True
               ).strip())
+
+          def fmt_srt_time(sec):
+              h = int(sec // 3600)
+              m = int((sec % 3600) // 60)
+              s = int(sec % 60)
+              ms = int((sec - int(sec)) * 1000)
+              return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+          def make_even_srt(text, total_dur, srt_path):
+              parts = [p.strip() for p in re.split(r"(?<=[.!؟،,])\s+", text) if p.strip()]
+              if not parts:
+                  parts = [text]
+              per_chunk = max(1.5, total_dur / len(parts))
+              lines = []
+              t = 0.0
+              for idx, chunk in enumerate(parts, 1):
+                  end = min(total_dur, t + per_chunk)
+                  lines.append(f"{idx}\n{fmt_srt_time(t)} --> {fmt_srt_time(end)}\n{chunk}\n")
+                  t = end
+              srt_path.write_text("\n".join(lines), encoding="utf-8")
+
+          def generate_tts(voiceover, voice, txt_path, audio_path, srt_path):
+              txt_path.write_text(voiceover, encoding="utf-8")
+              candidates = [voice, "ar-EG-SalmaNeural", "ar-EG-ShakirNeural"]
+              seen = set()
+              for v in candidates:
+                  if v in seen:
+                      continue
+                  seen.add(v)
+                  for attempt in range(2):
+                      try:
+                          print(f"Trying edge-tts voice={v} attempt={attempt+1}")
+                          run(["edge-tts", "--voice", v, "--file", str(txt_path),
+                               "--write-media", str(audio_path), "--write-subtitles", str(srt_path)])
+                          if audio_path.exists() and audio_path.stat().st_size > 1000:
+                              print("edge-tts succeeded!")
+                              return
+                      except Exception as e:
+                          print(f"edge-tts failed: {e}")
+                          time.sleep(2)
+              print("Falling back to gTTS (Google free Arabic TTS)...")
+              from gtts import gTTS
+              gTTS(text=voiceover, lang="ar").save(str(audio_path))
+              dur = get_duration(str(audio_path))
+              make_even_srt(voiceover, dur, srt_path)
+              print("gTTS succeeded!")
 
           def search_unsplash(query, access_key):
               params = urllib.parse.urlencode({
@@ -105,10 +151,8 @@ jobs:
           audio_path = work / "voice.mp3"
           srt_path = work / "subs.srt"
           out_mp4 = work / f"episode_{ep:02d}.mp4"
-          txt_path.write_text(voiceover, encoding="utf-8")
 
-          run(["edge-tts", "--voice", voice, "--file", str(txt_path),
-               "--write-media", str(audio_path), "--write-subtitles", str(srt_path)])
+          generate_tts(voiceover, voice, txt_path, audio_path, srt_path)
 
           duration = get_duration(str(audio_path))
           clip_len = 10
