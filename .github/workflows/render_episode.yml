@@ -4,221 +4,305 @@ on:
   workflow_dispatch:
     inputs:
       episode_number:
-        description: "Episode number (1-30)"
+        description: "Episode number (1..30)"
         required: true
         type: string
       title:
-        description: "Episode title"
+        description: "Arabic episode title"
         required: true
         type: string
       description:
-        description: "Post description & hashtags"
-        required: true
+        description: "Arabic description & hashtags"
+        required: false
         type: string
       voice:
-        description: "edge-tts Egyptian voice"
-        required: true
-        default: "ar-EG-ShakirNeural"
+        description: "Preferred edge-tts voice"
+        required: false
         type: string
       voiceover_b64:
-        description: "Base64-encoded Egyptian Arabic voiceover text"
+        description: "Base64 UTF-8 Egyptian Arabic narration script"
         required: true
         type: string
       stock_queries_b64:
-        description: "Base64-encoded JSON array of Unsplash queries"
-        required: true
+        description: "Base64 JSON array of fallback queries"
+        required: false
         type: string
       callback_webhook_url:
-        description: "n8n Cloud Webhook URL to receive final MP4"
+        description: "n8n Production Webhook URL to receive final MP4"
         required: true
         type: string
 
 jobs:
   render-and-send:
     runs-on: ubuntu-latest
-    steps:
-      - name: Install FFmpeg, Cairo Arabic Font, edge-tts & gTTS
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-noto-core fontconfig python3-pip curl
-          sudo mkdir -p /usr/share/fonts/truetype/cairo
-          sudo curl -sL "https://raw.githubusercontent.com/google/fonts/main/ofl/cairo/Cairo%5Bslnt%2Cwght%5D.ttf" -o /usr/share/fonts/truetype/cairo/Cairo.ttf || true
-          pip install --break-system-packages edge-tts gTTS
-          fc-cache -fv
+    timeout-minutes: 15
 
-      - name: Render 2-minute episode (Unsplash Zoom + Arabic TTS + Cairo Subs)
-        env:
-          UNSPLASH_KEY: ${{ secrets.UNSPLASH_ACCESS_KEY || secrets.PEXELS_API_KEY }}
-          EP_NUM: ${{ inputs.episode_number }}
-          VOICE: ${{ inputs.voice }}
-          VOICEOVER_B64: ${{ inputs.voiceover_b64 }}
-          QUERIES_B64: ${{ inputs.stock_queries_b64 }}
+    steps:
+      - name: Checkout repository (load character scenes)
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg & Static Arabic Fonts (Noto Sans Arabic)
         run: |
-          python3 - << 'PYEOF'
-          import base64, json, os, random, re, subprocess, time, urllib.parse, urllib.request
-          from pathlib import Path
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg fonts-noto-core fontconfig curl
+          sudo rm -f /usr/share/fonts/truetype/cairo/Cairo.ttf || true
+          sudo fc-cache -fv
+          fc-list :lang=ar | grep -i "Noto Sans Arabic" | head -n 5 || true
+          python3 -m pip install --upgrade pip edge-tts gTTS requests
+
+      - name: Prepare episode payload
+        env:
+          IN_EPISODE: ${{ github.event.inputs.episode_number }}
+          IN_TITLE: ${{ github.event.inputs.title }}
+          IN_DESC: ${{ github.event.inputs.description }}
+          IN_VOICE: ${{ github.event.inputs.voice }}
+          IN_VOICEOVER_B64: ${{ github.event.inputs.voiceover_b64 }}
+          IN_QUERIES_B64: ${{ github.event.inputs.stock_queries_b64 }}
+          IN_WEBHOOK: ${{ github.event.inputs.callback_webhook_url }}
+        run: |
+          python3 - << 'EOF'
+          import base64, json, os, re
+          os.makedirs("build", exist_ok=True)
+          raw_b64 = (os.environ.get("IN_VOICEOVER_B64") or "").strip()
+          raw_text = base64.b64decode(raw_b64).decode("utf-8", errors="ignore") if raw_b64 else ""
+          clean_text = re.sub(r'[\*#_`\[\]\(\)\{\}""«»"]', ' ', raw_text)
+          clean_text = re.sub(r'\.{2,}', '، ', clean_text)
+          clean_text = re.sub(r'\s+', ' ', clean_text).strip()
+          q_b64 = (os.environ.get("IN_QUERIES_B64") or "").strip()
+          try:
+              queries = json.loads(base64.b64decode(q_b64).decode("utf-8")) if q_b64 else []
+          except Exception:
+              queries = []
+          with open("build/job.json", "w", encoding="utf-8") as f:
+              json.dump({
+                  "episode_number": int(os.environ.get("IN_EPISODE") or "1"),
+                  "title": os.environ.get("IN_TITLE") or "مشاعر فاكهة",
+                  "description": os.environ.get("IN_DESC") or "",
+                  "voice": (os.environ.get("IN_VOICE") or "ar-EG-ShakirNeural").strip(),
+                  "voiceover": clean_text,
+                  "stock_queries": queries if isinstance(queries, list) else [],
+                  "callback_webhook_url": (os.environ.get("IN_WEBHOOK") or "").strip(),
+              }, f, ensure_ascii=False, indent=2)
+          EOF
+
+      - name: Render episode (Character Scenes + Egyptian TTS + Clean Arabic Subs)
+        env:
+          UNSPLASH_ACCESS_KEY: ${{ secrets.UNSPLASH_ACCESS_KEY || secrets.PEXELS_API_KEY }}
+        run: |
+          python3 - << 'EOF'
+          import glob, json, math, os, random, subprocess, time, requests
+          from gtts import gTTS
 
           def run(cmd):
+              print("RUN:", " ".join(cmd))
               subprocess.run(cmd, check=True)
 
           def get_duration(path):
-              return float(subprocess.check_output(
-                  ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                   "-of", "default=noprint_wrappers=1:nokey=1", path], text=True
-              ).strip())
+              out = subprocess.check_output([
+                  "ffprobe", "-v", "error",
+                  "-show_entries", "format=duration",
+                  "-of", "default=noprint_wrappers=1:nokey=1",
+                  path
+              ]).decode().strip()
+              return float(out)
 
-          def fmt_srt_time(sec):
+          def fmt_srt(sec):
+              sec = max(0.0, sec)
               h = int(sec // 3600)
               m = int((sec % 3600) // 60)
               s = int(sec % 60)
               ms = int((sec - int(sec)) * 1000)
               return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
-          def make_even_srt(text, total_dur, srt_path):
-              parts = [p.strip() for p in re.split(r"(?<=[.!؟،,])\s+", text) if p.strip()]
-              if not parts:
-                  parts = [text]
-              per_chunk = max(1.5, total_dur / len(parts))
+          def write_short_srt(text, total_dur, out_path, words_per_cue=5):
+              words = text.split()
+              chunks = [
+                  " ".join(words[i:i + words_per_cue])
+                  for i in range(0, len(words), words_per_cue)
+              ]
+              if not chunks:
+                  chunks = [text]
+              weights = [max(1, len(c)) for c in chunks]
+              total_w = sum(weights)
+              cur = 0.0
               lines = []
-              t = 0.0
-              for idx, chunk in enumerate(parts, 1):
-                  end = min(total_dur, t + per_chunk)
-                  lines.append(f"{idx}\n{fmt_srt_time(t)} --> {fmt_srt_time(end)}\n{chunk}\n")
-                  t = end
-              srt_path.write_text("\n".join(lines), encoding="utf-8")
+              for idx, (chunk, w) in enumerate(zip(chunks, weights), start=1):
+                  dur = total_dur * (w / total_w)
+                  end = min(total_dur, cur + dur)
+                  lines.append(f"{idx}\n{fmt_srt(cur)} --> {fmt_srt(end)}\n{chunk}\n")
+                  cur = end
+              with open(out_path, "w", encoding="utf-8") as f:
+                  f.write("\n".join(lines))
 
-          def generate_tts(voiceover, voice, txt_path, audio_path, srt_path):
-              txt_path.write_text(voiceover, encoding="utf-8")
-              candidates = [voice, "ar-EG-SalmaNeural", "ar-EG-ShakirNeural"]
-              seen = set()
-              for v in candidates:
-                  if v in seen:
-                      continue
-                  seen.add(v)
-                  for attempt in range(2):
+          with open("build/job.json", encoding="utf-8") as f:
+              job = json.load(f)
+
+          ep = job["episode_number"]
+          text = job["voiceover"]
+          if not text:
+              raise RuntimeError("Empty voiceover text received from n8n.")
+          with open("build/voice.txt", "w", encoding="utf-8") as f:
+              f.write(text)
+
+          first_voice = job.get("voice") or "ar-EG-ShakirNeural"
+          second_voice = "ar-EG-SalmaNeural" if "Shakir" in first_voice else "ar-EG-ShakirNeural"
+          tts_ok = False
+          for voice in [first_voice, second_voice]:
+              for attempt in range(2):
+                  try:
+                      print(f"Trying edge-tts voice={voice} attempt={attempt+1}")
+                      run([
+                          "edge-tts",
+                          "--voice", voice,
+                          "--rate=-4%",
+                          "--file", "build/voice.txt",
+                          "--write-media", "build/voice.mp3"
+                      ])
+                      if os.path.exists("build/voice.mp3") and os.path.getsize("build/voice.mp3") > 5000:
+                          print(f"VOICE_ENGINE=edge-tts ({voice})")
+                          tts_ok = True
+                          break
+                  except Exception as e:
+                      print(f"edge-tts failed ({voice} #{attempt+1}): {e}")
+                      time.sleep(3)
+              if tts_ok:
+                  break
+
+          if not tts_ok:
+              print("VOICE_ENGINE=gTTS_fallback (ar)")
+              gTTS(text=text, lang="ar", slow=False).save("build/voice.mp3")
+
+          audio_dur = get_duration("build/voice.mp3")
+          print(f"Audio duration: {audio_dur:.2f}s")
+          write_short_srt(text, audio_dur, "build/subs.srt", words_per_cue=5)
+
+          scene_files = []
+          for ext in ("*.jpg", "*.jpeg", "*.png", "*.webp"):
+              scene_files.extend(glob.glob(os.path.join("scenes", ext)))
+          scene_files = sorted(scene_files)
+          random.Random(ep).shuffle(scene_files)
+
+          if not scene_files:
+              print("No images in scenes/ — falling back to Unsplash.")
+              unsplash_key = (os.environ.get("UNSPLASH_ACCESS_KEY") or "").strip()
+              if unsplash_key:
+                  for q in (job.get("stock_queries") or ["warm cafe night lights", "cozy street evening"])[:6]:
                       try:
-                          print(f"Trying edge-tts voice={v} attempt={attempt+1}")
-                          run(["edge-tts", "--voice", v, "--file", str(txt_path),
-                               "--write-media", str(audio_path), "--write-subtitles", str(srt_path)])
-                          if audio_path.exists() and audio_path.stat().st_size > 1000:
-                              print("edge-tts succeeded!")
-                              return
+                          r = requests.get(
+                              "https://api.unsplash.com/search/photos",
+                              params={"query": q, "per_page": 2, "orientation": "portrait", "client_id": unsplash_key},
+                              timeout=20,
+                          )
+                          if r.status_code == 200:
+                              for item in (r.json().get("results") or []):
+                                  u = item.get("urls", {}).get("regular")
+                                  if u:
+                                      p = f"build/un_{len(scene_files):02d}.jpg"
+                                      with open(p, "wb") as img_f:
+                                          img_f.write(requests.get(u, timeout=30).content)
+                                      scene_files.append(p)
+                                      break
                       except Exception as e:
-                          print(f"edge-tts failed: {e}")
-                          time.sleep(2)
-              print("Falling back to gTTS (Google free Arabic TTS)...")
-              from gtts import gTTS
-              gTTS(text=voiceover, lang="ar").save(str(audio_path))
-              dur = get_duration(str(audio_path))
-              make_even_srt(voiceover, dur, srt_path)
-              print("gTTS succeeded!")
+                          print("Unsplash error:", e)
 
-          def search_unsplash(query, access_key):
-              params = urllib.parse.urlencode({
-                  "query": query,
-                  "orientation": "portrait",
-                  "per_page": 6,
-                  "client_id": access_key,
-              })
-              req = urllib.request.Request(
-                  f"https://api.unsplash.com/search/photos?{params}",
-                  headers={"User-Agent": "n8n-reels-bot/1.0"}
-              )
-              with urllib.request.urlopen(req, timeout=30) as r:
-                  results = json.loads(r.read().decode("utf-8")).get("results", [])
-              if not results:
-                  return None
-              pick = random.choice(results)
-              return pick.get("urls", {}).get("regular")
+          if not scene_files:
+              raise RuntimeError("No scene images available. Upload character images to scenes/ in GitHub.")
 
-          def download(url, dest):
-              req = urllib.request.Request(url, headers={"User-Agent": "n8n-reels-bot/1.0"})
-              with urllib.request.urlopen(req, timeout=90) as r, open(dest, "wb") as f:
-                  while chunk := r.read(65536):
-                      f.write(chunk)
+          print(f"Loaded {len(scene_files)} scene images:", scene_files)
 
-          ep = int(os.environ["EP_NUM"])
-          voice = os.environ["VOICE"]
-          access_key = os.environ["UNSPLASH_KEY"].strip()
-          voiceover = base64.b64decode(os.environ["VOICEOVER_B64"]).decode("utf-8")
-          queries = json.loads(base64.b64decode(os.environ["QUERIES_B64"]).decode("utf-8"))
-          if not queries:
-              queries = ["cairo night street", "dramatic clouds", "old phone dark"]
-
-          work = Path("build")
-          work.mkdir(exist_ok=True)
-          txt_path = work / "voice.txt"
-          audio_path = work / "voice.mp3"
-          srt_path = work / "subs.srt"
-          out_mp4 = work / f"episode_{ep:02d}.mp4"
-
-          generate_tts(voiceover, voice, txt_path, audio_path, srt_path)
-
-          duration = get_duration(str(audio_path))
-          clip_len = 10
+          clip_dur = 6.0
           fps = 25
-          frames = clip_len * fps
-          needed = max(len(queries), int(duration // clip_len) + 1)
-          norm_clips = []
+          frames = int(clip_dur * fps)
+          needed = max(1, math.ceil(audio_dur / clip_dur))
+          concat_lines = []
+
+          motion_patterns = [
+              f"scale=1280:2276:force_original_aspect_ratio=increase,crop=1080:1920,"
+              f"zoompan=z='min(zoom+0.0010,1.16)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps}",
+              f"scale=1280:2276:force_original_aspect_ratio=increase,crop=1080:1920,"
+              f"zoompan=z='if(lte(zoom,1.0),1.15,max(1.0,zoom-0.0010))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps}",
+              f"scale=1320:2346:force_original_aspect_ratio=increase,crop=1080:1920,"
+              f"zoompan=z='1.12':x='(iw-iw/zoom)*(on/{frames})':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps}",
+              f"scale=1320:2346:force_original_aspect_ratio=increase,crop=1080:1920,"
+              f"zoompan=z='1.12':x='(iw-iw/zoom)*(1-on/{frames})':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps}",
+          ]
 
           for i in range(needed):
-              url = None
-              try:
-                  url = search_unsplash(queries[i % len(queries)], access_key)
-              except Exception as e:
-                  print(f"Query failed: {e}")
-              if not url:
-                  try:
-                      url = search_unsplash("moody dark city night", access_key)
-                  except Exception:
-                      continue
-              if not url:
-                  continue
-              img = work / f"img_{i:02d}.jpg"
-              clip = work / f"clip_{i:02d}.mp4"
-              try:
-                  download(url, img)
-                  vf_zoom = (
-                      "scale=1080:1920:force_original_aspect_ratio=increase,"
-                      "crop=1080:1920,"
-                      f"zoompan=z='min(zoom+0.0008,1.15)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps={fps},"
-                      "format=yuv420p"
-                  )
-                  run(["ffmpeg", "-y", "-loop", "1", "-i", str(img), "-t", str(clip_len),
-                       "-vf", vf_zoom, "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", str(clip)])
-                  norm_clips.append(clip)
-                  img.unlink(missing_ok=True)
-              except Exception as e:
-                  print(f"Clip {i} failed: {e}")
+              src = scene_files[i % len(scene_files)]
+              dst = f"build/clip_{i:02d}.mp4"
+              vf = motion_patterns[i % len(motion_patterns)] + ",format=yuv420p"
+              run([
+                  "ffmpeg", "-y",
+                  "-loop", "1", "-i", src,
+                  "-vf", vf,
+                  "-t", str(clip_dur),
+                  "-an",
+                  "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                  dst
+              ])
+              concat_lines.append(f"file '{os.path.abspath(dst)}'\n")
 
-          if not norm_clips:
-              raise RuntimeError("No Unsplash photos downloaded. Check UNSPLASH_ACCESS_KEY / PEXELS_API_KEY secret.")
+          with open("build/concat.txt", "w", encoding="utf-8") as f:
+              f.writelines(concat_lines)
 
-          concat_txt = work / "concat.txt"
-          concat_txt.write_text("\n".join(f"file '{c.resolve()}'" for c in norm_clips), encoding="utf-8")
-          merged = work / "merged.mp4"
-          run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", str(merged)])
+          run([
+              "ffmpeg", "-y",
+              "-f", "concat", "-safe", "0", "-i", "build/concat.txt",
+              "-c", "copy",
+              "build/raw_video.mp4"
+          ])
 
-          srt_esc = str(srt_path.resolve()).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
-          style = "FontName=Cairo,FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H80000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=95"
-          vf = f"subtitles='{srt_esc}':charenc=UTF-8:force_style='{style}'"
+          sub_style = (
+              "FontName=Noto Sans Arabic,"
+              "FontSize=19,"
+              "Bold=1,"
+              "PrimaryColour=&H00FFFFFF,"
+              "OutlineColour=&H00000000,"
+              "BackColour=&H99000000,"
+              "BorderStyle=4,"
+              "Outline=2,"
+              "Shadow=0,"
+              "Alignment=2,"
+              "MarginV=110,"
+              "MarginL=45,"
+              "MarginR=45"
+          )
 
-          run(["ffmpeg", "-y", "-stream_loop", "-1", "-i", str(merged), "-i", str(audio_path),
-               "-vf", vf, "-c:v", "libx264", "-preset", "fast", "-crf", "23",
-               "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out_mp4)])
-          print(f"Rendered {out_mp4} ({duration:.1f}s)")
-          PYEOF
+          out_mp4 = f"build/episode_{ep:02d}.mp4"
+          run([
+              "ffmpeg", "-y",
+              "-i", "build/raw_video.mp4",
+              "-i", "build/voice.mp3",
+              "-vf", f"subtitles=build/subs.srt:force_style='{sub_style}'",
+              "-map", "0:v:0", "-map", "1:a:0",
+              "-shortest",
+              "-c:v", "libx264", "-preset", "medium", "-crf", "22",
+              "-c:a", "aac", "-b:a", "192k",
+              "-movflags", "+faststart",
+              out_mp4
+          ])
+          print(f"FINAL_MP4={out_mp4} SIZE={os.path.getsize(out_mp4)} bytes")
+          EOF
 
       - name: Send final MP4 to n8n Cloud Webhook
-        env:
-          EP_NUM: ${{ inputs.episode_number }}
-          EP_TITLE: ${{ inputs.title }}
-          EP_DESC: ${{ inputs.description }}
-          WEBHOOK_URL: ${{ inputs.callback_webhook_url }}
         run: |
-          EP_PAD=$(printf "%02d" "$EP_NUM")
-          curl -f -X POST "$WEBHOOK_URL" \
-            -F "data=@build/episode_${EP_PAD}.mp4;type=video/mp4" \
-            -F "episode_number=$EP_NUM" \
-            -F "title=$EP_TITLE" \
-            -F "description=$EP_DESC"
+          python3 - << 'EOF'
+          import json, subprocess
+          with open("build/job.json", encoding="utf-8") as f:
+              job = json.load(f)
+          ep = job["episode_number"]
+          mp4 = f"build/episode_{ep:02d}.mp4"
+          url = job["callback_webhook_url"]
+          if not url:
+              raise RuntimeError("Missing callback_webhook_url")
+          cmd = [
+              "curl", "-sS", "-f", "-X", "POST", url,
+              "-F", f"episode_number={ep}",
+              "-F", f"title={job['title']}",
+              "-F", f"description={job['description']}",
+              "-F", f"data=@{mp4};type=video/mp4",
+          ]
+          print("Posting MP4 to webhook:", url)
+          subprocess.run(cmd, check=True)
+          print("Webhook delivery OK!")
+          EOF
