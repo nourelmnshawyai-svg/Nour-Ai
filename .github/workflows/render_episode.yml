@@ -84,7 +84,7 @@ jobs:
           print("Payload prepared OK, script length:", len(clean_text))
           EOF
 
-      - name: Render episode (Synced Scenes + Speech Bubbles + Gemini TTS)
+      - name: Render episode (Dynamic Character Sync + Speech Bubbles + Gemini TTS)
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           UNSPLASH_ACCESS_KEY: ${{ secrets.UNSPLASH_ACCESS_KEY || secrets.PEXELS_API_KEY }}
@@ -121,67 +121,51 @@ jobs:
                   return matches[0]
               raise RuntimeError("No static Arabic font found!")
 
-          # Exact mapping of the 8 uploaded 3D fruit scenes & speaker sides
-          SCENE_MAP = [
+          CHAR_SCENES = [
               {
                   "file": "scenes/watermarked_img_8300031700926562708.jpg",
-                  "left": ["العم راي", "راي", "التفاحة", "تفاحة", "تفاح"],
-                  "right": ["زين", "الموزة", "موزة", "موز"],
-                  "keywords": ["العم راي", "راي", "تفاحة", "تفاح", "القهوة", "قهوة"],
-              },
-              {
-                  "file": "scenes/watermarked_img_14513928928033605577.jpg",
-                  "left": [],
-                  "right": [],
-                  "keywords": ["زين لوحده", "سرحان", "لوحده", "بفكر", "تعبان"],
+                  "left": ["العم راي", "راي", "التفاحة", "تفاحة", "التفاح", "تفاح"],
+                  "right": ["زين", "الموزة", "موزة", "الموز", "موز"],
               },
               {
                   "file": "scenes/watermarked_img_8453672752150324651.jpg",
                   "left": ["الليمون", "ليمون", "ليمونة"],
                   "right": ["الفراولة", "فراولة"],
-                  "keywords": ["ليمون", "ليمونة", "فراولة", "الشارع"],
-              },
-              {
-                  "file": "scenes/watermarked_img_8714583535495535847.jpg",
-                  "left": [],
-                  "right": [],
-                  "keywords": ["الكل", "كلهم", "أصحاب", "شلة", "الناس", "قدام الناس", "الجميع"],
-                  "is_group": True,
               },
               {
                   "file": "scenes/watermarked_img_1928736211440235234.jpg",
                   "left": ["الأفوكادو", "أفوكادو", "افوكادو"],
-                  "right": ["جوز الهند", "جوز هند", "جوز"],
-                  "keywords": ["أفوكادو", "افوكادو", "جوز هند", "جوز الهند", "كافيه"],
+                  "right": ["جوز الهند", "جوز هند"],
               },
               {
                   "file": "scenes/watermarked_img_14532560054332906783.jpg",
-                  "left": ["البرتقالة", "برتقالة", "برتقال"],
+                  "left": ["البرتقالة", "برتقالة", "البرتقال", "برتقال"],
                   "right": ["الأناناس", "أناناس", "اناناس"],
-                  "keywords": ["برتقالة", "برتقال", "أناناس", "اناناس", "شغل", "المكتب", "المدير"],
               },
               {
                   "file": "scenes/watermarked_img_6625417769134920570.jpg",
                   "left": ["الكيوي", "كيوي"],
                   "right": ["العنب", "عنب"],
-                  "keywords": ["كيوي", "عنب", "بالليل"],
               },
               {
                   "file": "scenes/watermarked_img_15956116664129810331.jpg",
-                  "left": ["المانجو", "مانجو", "مانجة", "مانجا"],
-                  "right": ["البطيخة", "بطيخة", "بطيخ"],
-                  "keywords": ["مانجو", "مانجة", "مانجا", "بطيخة", "بطيخ", "الغروب", "روف"],
+                  "left": ["المانجو", "مانجو", "المانجة", "مانجة", "مانجا"],
+                  "right": ["البطيخة", "بطيخة", "البطيخ", "بطيخ"],
               },
           ]
+          GROUP_SCENE = "scenes/watermarked_img_8714583535495535847.jpg"
+          SOLO_SCENE = "scenes/watermarked_img_14513928928033605577.jpg"
 
-          # Split text into natural spoken beats (by punctuation, capped to ~7 words each)
-          def split_into_beats(text, max_words=7):
+          SPEAKING_VERBS = ["قال", "قالت", "رد", "ردت", "بيقول", "بتقول", "سأل", "سألت", "بيحكي", "بتحكي", "صرخ", "همس", "ضحك"]
+          NARRATOR_RESETS = ["السر في", "قول لي في التعليقات", "واستنى الحلقة", "الحقيقة ان", "الحقيقة إن", "تخيل حد", "تخيل واحد", "وسابه ومشي", "رد الفعل"]
+
+          def split_into_beats(text, max_words=6):
               parts = re.split(r'([\.؟!،:]+)', text)
               sentences = []
               for i in range(0, len(parts), 2):
                   seg = parts[i].strip()
                   punct = parts[i + 1].strip() if i + 1 < len(parts) else ""
-                  full = (seg + (punct if punct else "")).strip()
+                  full = (seg + punct).strip()
                   if full:
                       sentences.append(full)
               beats = []
@@ -194,34 +178,80 @@ jobs:
                           beats.append(" ".join(words[j:j + max_words]))
               return beats or [text]
 
-          def match_scene_and_side(beat_text, available_files, current_scene):
-              # 1) Direct character match picks exact scene & speaking side
-              best = None
-              for sc in SCENE_MAP:
+          def find_first_char_match(beat_text, available_files):
+              best_pos = 10**9
+              best_match = None
+              for sc in CHAR_SCENES:
                   if sc["file"] not in available_files:
                       continue
-                  for kw in sc["left"]:
-                      if kw in beat_text:
-                          best = (sc, "left")
-                          break
-                  if best:
-                      break
-                  for kw in sc["right"]:
-                      if kw in beat_text:
-                          best = (sc, "right")
-                          break
-                  if best:
-                      break
-                  for kw in sc["keywords"]:
-                      if kw in beat_text:
-                          best = (sc, "center")
-                          break
-                  if best:
-                      break
-              if best:
-                  return best[0], best[1]
-              # 2) No character mentioned -> stay on current scene (narrator pill)
-              return current_scene, "center"
+                  for side in ("left", "right"):
+                      for kw in sc[side]:
+                          idx = beat_text.find(kw)
+                          if idx != -1 and idx < best_pos:
+                              best_pos = idx
+                              best_match = (sc["file"], side)
+              return best_match
+
+          def build_timeline(beats, audio_dur, available_files, ep):
+              pool = [sc["file"] for sc in CHAR_SCENES if sc["file"] in available_files]
+              if GROUP_SCENE in available_files:
+                  pool.insert(0, GROUP_SCENE)
+              if SOLO_SCENE in available_files:
+                  pool.append(SOLO_SCENE)
+              if not pool:
+                  pool = sorted(available_files)
+
+              weights = [max(2, len(b)) for b in beats]
+              total_w = sum(weights)
+
+              timeline = []
+              cur_t = 0.0
+              cur_scene = pool[ep % len(pool)]
+              active_side = "center"
+              quote_ttl = 0
+              narrator_elapsed = 0.0
+              rot_idx = ep % len(pool)
+
+              for b, w in zip(beats, weights):
+                  dur = audio_dur * (w / total_w)
+                  end_t = min(audio_dur, cur_t + dur)
+
+                  is_reset = any(r in b for r in NARRATOR_RESETS)
+                  has_speak_verb = any(v in b for v in SPEAKING_VERBS) or (":" in b)
+                  match = find_first_char_match(b, available_files)
+
+                  if is_reset and not match:
+                      active_side = "center"
+                      quote_ttl = 0
+                  elif match:
+                      cur_scene, char_side = match
+                      active_side = char_side
+                      quote_ttl = 3 if has_speak_verb else 2
+                      narrator_elapsed = 0.0
+                  elif quote_ttl > 0:
+                      quote_ttl -= 1
+                  else:
+                      active_side = "center"
+                      narrator_elapsed += dur
+                      if narrator_elapsed >= 4.5 and len(pool) > 1:
+                          rot_idx = (rot_idx + 1) % len(pool)
+                          if pool[rot_idx] == cur_scene:
+                              rot_idx = (rot_idx + 1) % len(pool)
+                          cur_scene = pool[rot_idx]
+                          narrator_elapsed = 0.0
+
+                  timeline.append({
+                      "text": b,
+                      "start": cur_t,
+                      "end": end_t,
+                      "dur": max(0.35, end_t - cur_t),
+                      "scene": cur_scene,
+                      "side": active_side,
+                  })
+                  print(f"[{cur_t:5.2f}s-{end_t:5.2f}s] {os.path.basename(cur_scene)[-10:]} ({active_side:6s}) | {b}")
+                  cur_t = end_t
+
+              return timeline
 
           def draw_speech_bubble(text, side, font, out_path):
               W, H = 980, 260
@@ -232,7 +262,7 @@ jobs:
               lines, cur = [], ""
               for w in words:
                   t = (cur + " " + w).strip()
-                  if draw.textbbox((0, 0), t, font=font, direction="rtl")[2] <= 790 or not cur:
+                  if draw.textbbox((0, 0), t, font=font, direction="rtl")[2] <= 780 or not cur:
                       cur = t
                   else:
                       lines.append(cur)
@@ -248,12 +278,12 @@ jobs:
 
               if side == "left":
                   bx0 = 40
-                  tail_x = bx0 + min(150, bw // 3)
-                  tip_x = tail_x - 36
+                  tail_x = bx0 + min(160, bw // 3)
+                  tip_x = tail_x - 40
               elif side == "right":
                   bx0 = W - bw - 40
-                  tail_x = bx0 + bw - min(150, bw // 3)
-                  tip_x = tail_x + 36
+                  tail_x = bx0 + bw - min(160, bw // 3)
+                  tip_x = tail_x + 40
               else:
                   bx0 = (W - bw) // 2
                   tail_x = None
@@ -263,27 +293,24 @@ jobs:
               bx1, by1 = bx0 + bw, by0 + bh
 
               if side == "center":
-                  fill_col = (12, 16, 26, 222)
+                  fill_col = (12, 16, 26, 224)
                   text_col = (255, 255, 255, 255)
-                  outline_col = (255, 200, 80, 230)
+                  outline_col = (255, 200, 80, 235)
               else:
-                  fill_col = (255, 252, 245, 246)
+                  fill_col = (255, 252, 245, 248)
                   text_col = (20, 22, 32, 255)
                   outline_col = (255, 175, 55, 255)
 
-              # Shadow
               draw.rounded_rectangle([bx0 + 4, by0 + 6, bx1 + 4, by1 + 6], radius=34, fill=(0, 0, 0, 95))
               if tail_x is not None:
-                  draw.polygon([(tail_x - 22, by1 - 2), (tail_x + 22, by1 - 2), (tip_x + 4, by1 + 48)], fill=(0, 0, 0, 95))
+                  draw.polygon([(tail_x - 22, by1 - 2), (tail_x + 22, by1 - 2), (tip_x + 4, by1 + 52)], fill=(0, 0, 0, 95))
 
-              # Main bubble body
               draw.rounded_rectangle([bx0, by0, bx1, by1], radius=34, fill=fill_col, outline=outline_col, width=4)
 
-              # Clean seamless pointer tail
               if tail_x is not None:
                   p1 = (tail_x - 22, by1 - 3)
                   p2 = (tail_x + 22, by1 - 3)
-                  p3 = (tip_x, by1 + 44)
+                  p3 = (tip_x, by1 + 48)
                   draw.polygon([p1, p2, p3], fill=fill_col)
                   draw.line([p1, p3], fill=outline_col, width=4)
                   draw.line([p2, p3], fill=outline_col, width=4)
@@ -309,7 +336,7 @@ jobs:
           with open("build/voice.txt", "w", encoding="utf-8") as f:
               f.write(text)
 
-          # 1) Primary TTS: Gemini 3.8 Flash TTS (Natural Egyptian Arabic)
+          # 1) Primary TTS: Gemini 3.8 Flash TTS
           voice_path = "build/voice.wav"
           tts_ok = False
           gemini_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
@@ -342,8 +369,7 @@ jobs:
                   if r.status_code == 200:
                       data = r.json()
                       part = data["candidates"][0]["content"]["parts"][0]
-                      b64_audio = part["inlineData"]["data"]
-                      raw_audio = base64.b64decode(b64_audio)
+                      raw_audio = base64.b64decode(part["inlineData"]["data"])
                       if raw_audio[:4] == b"RIFF":
                           with open(voice_path, "wb") as af:
                               af.write(raw_audio)
@@ -360,8 +386,6 @@ jobs:
                       print(f"Gemini TTS HTTP {r.status_code}: {r.text[:400]}")
               except Exception as e:
                   print("Gemini TTS error:", e)
-          else:
-              print("GEMINI_API_KEY secret is empty!")
 
           if not tts_ok:
               voice_path = "build/voice.mp3"
@@ -384,40 +408,13 @@ jobs:
           audio_dur = get_duration(voice_path)
           print(f"Audio duration: {audio_dur:.2f}s")
 
-          # 2) Verify available 3D scenes in repo
           available_files = {p.replace("\\", "/") for ext in ("*.jpg", "*.jpeg", "*.png", "*.webp") for p in glob.glob(os.path.join("scenes", ext))}
           if not available_files:
               raise RuntimeError("No scene images available in scenes/.")
 
-          group_scene = next((sc for sc in SCENE_MAP if sc.get("is_group") and sc["file"] in available_files), None)
-          fallback_file = sorted(available_files)[0]
-          default_scene = group_scene or {"file": fallback_file, "left": [], "right": [], "keywords": []}
+          beats = split_into_beats(text, max_words=6)
+          timeline = build_timeline(beats, audio_dur, available_files, ep)
 
-          # 3) Map every spoken beat to the EXACT matching scene & speaking side!
-          beats = split_into_beats(text, max_words=7)
-          weights = [max(2, len(b)) for b in beats]
-          total_w = sum(weights)
-
-          timeline = []
-          cur_t = 0.0
-          cur_scene = default_scene
-          for b, w in zip(beats, weights):
-              dur = audio_dur * (w / total_w)
-              end_t = min(audio_dur, cur_t + dur)
-              sc, side = match_scene_and_side(b, available_files, cur_scene)
-              cur_scene = sc
-              timeline.append({
-                  "text": b,
-                  "start": cur_t,
-                  "end": end_t,
-                  "dur": max(0.4, end_t - cur_t),
-                  "scene": sc["file"],
-                  "side": side,
-              })
-              print(f"[{cur_t:5.2f}s-{end_t:5.2f}s] {os.path.basename(sc['file'])[-10:]} ({side:6s}) | {b}")
-              cur_t = end_t
-
-          # 4) Merge consecutive beats that use the SAME scene into smooth continuous Ken Burns clips
           scene_segs = []
           for item in timeline:
               if scene_segs and scene_segs[-1]["scene"] == item["scene"]:
@@ -425,6 +422,7 @@ jobs:
               else:
                   scene_segs.append({"scene": item["scene"], "dur": item["dur"]})
 
+          print(f"Total scene switches: {len(scene_segs)}")
           fps = 25
           concat_lines = []
           for i, seg in enumerate(scene_segs):
@@ -432,9 +430,9 @@ jobs:
               seg_dur = round(seg["dur"], 3)
               frames = max(10, int(seg_dur * fps))
               if i % 2 == 0:
-                  vf = f"scale=1280:2276:force_original_aspect_ratio=increase,crop=1080:1920,zoompan=z='min(zoom+0.0008,1.14)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps},format=yuv420p"
+                  vf = f"scale=1280:2276:force_original_aspect_ratio=increase,crop=1080:1920,zoompan=z='min(zoom+0.0009,1.15)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps},format=yuv420p"
               else:
-                  vf = f"scale=1280:2276:force_original_aspect_ratio=increase,crop=1080:1920,zoompan=z='if(lte(zoom,1.0),1.13,max(1.0,zoom-0.0008))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps},format=yuv420p"
+                  vf = f"scale=1280:2276:force_original_aspect_ratio=increase,crop=1080:1920,zoompan=z='if(lte(zoom,1.0),1.14,max(1.0,zoom-0.0009))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps},format=yuv420p"
               run(["ffmpeg", "-y", "-loop", "1", "-i", seg["scene"], "-vf", vf, "-t", str(seg_dur), "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", dst])
               concat_lines.append(f"file '{os.path.abspath(dst)}'\n")
 
@@ -442,7 +440,6 @@ jobs:
               f.writelines(concat_lines)
           run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "build/concat.txt", "-c", "copy", "build/raw_video.mp4"])
 
-          # 5) Render comic speech bubbles (dialogue -> above speaker with tail, narrator -> bottom pill)
           font_path = find_arabic_font()
           font = ImageFont.truetype(font_path, 42)
           ff_inputs = ["-i", "build/raw_video.mp4", "-i", voice_path]
@@ -454,7 +451,7 @@ jobs:
               ff_inputs.extend(["-i", p_path])
               in_idx = idx + 2
               out_label = f"[v{idx}]"
-              y_pos = 1500 if item["side"] == "center" else 440
+              y_pos = 1500 if item["side"] == "center" else 420
               filter_parts.append(f"{last_label}[{in_idx}:v]overlay=x=(W-w)/2:y={y_pos}:enable='between(t,{item['start']:.2f},{item['end']:.2f})'{out_label}")
               last_label = out_label
 
