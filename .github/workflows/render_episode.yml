@@ -84,13 +84,13 @@ jobs:
           print("Payload prepared OK, script length:", len(clean_text))
           EOF
 
-      - name: Render episode (Scenes + Gemini Egyptian TTS + Zero-Box PNG Subs)
+      - name: Render episode (Synced Scenes + Speech Bubbles + Gemini TTS)
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           UNSPLASH_ACCESS_KEY: ${{ secrets.UNSPLASH_ACCESS_KEY || secrets.PEXELS_API_KEY }}
         run: |
           python3 - << 'EOF'
-          import base64, glob, json, math, os, random, subprocess, time, wave, requests
+          import base64, glob, json, math, os, random, re, subprocess, time, wave, requests
           from gtts import gTTS
           from PIL import Image, ImageDraw, ImageFont
 
@@ -121,20 +121,183 @@ jobs:
                   return matches[0]
               raise RuntimeError("No static Arabic font found!")
 
-          def wrap_arabic(draw, text, font, max_w):
+          # Exact mapping of the 8 uploaded 3D fruit scenes & speaker sides
+          SCENE_MAP = [
+              {
+                  "file": "scenes/watermarked_img_8300031700926562708.jpg",
+                  "left": ["العم راي", "راي", "التفاحة", "تفاحة", "تفاح"],
+                  "right": ["زين", "الموزة", "موزة", "موز"],
+                  "keywords": ["العم راي", "راي", "تفاحة", "تفاح", "القهوة", "قهوة"],
+              },
+              {
+                  "file": "scenes/watermarked_img_14513928928033605577.jpg",
+                  "left": [],
+                  "right": [],
+                  "keywords": ["زين لوحده", "سرحان", "لوحده", "بفكر", "تعبان"],
+              },
+              {
+                  "file": "scenes/watermarked_img_8453672752150324651.jpg",
+                  "left": ["الليمون", "ليمون", "ليمونة"],
+                  "right": ["الفراولة", "فراولة"],
+                  "keywords": ["ليمون", "ليمونة", "فراولة", "الشارع"],
+              },
+              {
+                  "file": "scenes/watermarked_img_8714583535495535847.jpg",
+                  "left": [],
+                  "right": [],
+                  "keywords": ["الكل", "كلهم", "أصحاب", "شلة", "الناس", "قدام الناس", "الجميع"],
+                  "is_group": True,
+              },
+              {
+                  "file": "scenes/watermarked_img_1928736211440235234.jpg",
+                  "left": ["الأفوكادو", "أفوكادو", "افوكادو"],
+                  "right": ["جوز الهند", "جوز هند", "جوز"],
+                  "keywords": ["أفوكادو", "افوكادو", "جوز هند", "جوز الهند", "كافيه"],
+              },
+              {
+                  "file": "scenes/watermarked_img_14532560054332906783.jpg",
+                  "left": ["البرتقالة", "برتقالة", "برتقال"],
+                  "right": ["الأناناس", "أناناس", "اناناس"],
+                  "keywords": ["برتقالة", "برتقال", "أناناس", "اناناس", "شغل", "المكتب", "المدير"],
+              },
+              {
+                  "file": "scenes/watermarked_img_6625417769134920570.jpg",
+                  "left": ["الكيوي", "كيوي"],
+                  "right": ["العنب", "عنب"],
+                  "keywords": ["كيوي", "عنب", "بالليل"],
+              },
+              {
+                  "file": "scenes/watermarked_img_15956116664129810331.jpg",
+                  "left": ["المانجو", "مانجو", "مانجة", "مانجا"],
+                  "right": ["البطيخة", "بطيخة", "بطيخ"],
+                  "keywords": ["مانجو", "مانجة", "مانجا", "بطيخة", "بطيخ", "الغروب", "روف"],
+              },
+          ]
+
+          # Split text into natural spoken beats (by punctuation, capped to ~7 words each)
+          def split_into_beats(text, max_words=7):
+              parts = re.split(r'([\.؟!،:]+)', text)
+              sentences = []
+              for i in range(0, len(parts), 2):
+                  seg = parts[i].strip()
+                  punct = parts[i + 1].strip() if i + 1 < len(parts) else ""
+                  full = (seg + (punct if punct else "")).strip()
+                  if full:
+                      sentences.append(full)
+              beats = []
+              for s in sentences:
+                  words = s.split()
+                  if len(words) <= max_words:
+                      beats.append(s)
+                  else:
+                      for j in range(0, len(words), max_words):
+                          beats.append(" ".join(words[j:j + max_words]))
+              return beats or [text]
+
+          def match_scene_and_side(beat_text, available_files, current_scene):
+              # 1) Direct character match picks exact scene & speaking side
+              best = None
+              for sc in SCENE_MAP:
+                  if sc["file"] not in available_files:
+                      continue
+                  for kw in sc["left"]:
+                      if kw in beat_text:
+                          best = (sc, "left")
+                          break
+                  if best:
+                      break
+                  for kw in sc["right"]:
+                      if kw in beat_text:
+                          best = (sc, "right")
+                          break
+                  if best:
+                      break
+                  for kw in sc["keywords"]:
+                      if kw in beat_text:
+                          best = (sc, "center")
+                          break
+                  if best:
+                      break
+              if best:
+                  return best[0], best[1]
+              # 2) No character mentioned -> stay on current scene (narrator pill)
+              return current_scene, "center"
+
+          def draw_speech_bubble(text, side, font, out_path):
+              W, H = 980, 260
+              img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+              draw = ImageDraw.Draw(img)
+
               words = text.split()
               lines, cur = [], ""
               for w in words:
-                  test = (cur + " " + w).strip()
-                  bbox = draw.textbbox((0, 0), test, font=font, direction="rtl")
-                  if bbox[2] - bbox[0] <= max_w or not cur:
-                      cur = test
+                  t = (cur + " " + w).strip()
+                  if draw.textbbox((0, 0), t, font=font, direction="rtl")[2] <= 790 or not cur:
+                      cur = t
                   else:
                       lines.append(cur)
                       cur = w
               if cur:
                   lines.append(cur)
-              return lines[:2]
+              lines = lines[:2]
+
+              line_h = 58
+              max_lw = max((draw.textbbox((0, 0), ln, font=font, direction="rtl")[2] for ln in lines), default=200)
+              bw = min(880, max(300, max_lw + 66))
+              bh = len(lines) * line_h + 38
+
+              if side == "left":
+                  bx0 = 40
+                  tail_x = bx0 + min(150, bw // 3)
+                  tip_x = tail_x - 36
+              elif side == "right":
+                  bx0 = W - bw - 40
+                  tail_x = bx0 + bw - min(150, bw // 3)
+                  tip_x = tail_x + 36
+              else:
+                  bx0 = (W - bw) // 2
+                  tail_x = None
+                  tip_x = None
+
+              by0 = 20
+              bx1, by1 = bx0 + bw, by0 + bh
+
+              if side == "center":
+                  fill_col = (12, 16, 26, 222)
+                  text_col = (255, 255, 255, 255)
+                  outline_col = (255, 200, 80, 230)
+              else:
+                  fill_col = (255, 252, 245, 246)
+                  text_col = (20, 22, 32, 255)
+                  outline_col = (255, 175, 55, 255)
+
+              # Shadow
+              draw.rounded_rectangle([bx0 + 4, by0 + 6, bx1 + 4, by1 + 6], radius=34, fill=(0, 0, 0, 95))
+              if tail_x is not None:
+                  draw.polygon([(tail_x - 22, by1 - 2), (tail_x + 22, by1 - 2), (tip_x + 4, by1 + 48)], fill=(0, 0, 0, 95))
+
+              # Main bubble body
+              draw.rounded_rectangle([bx0, by0, bx1, by1], radius=34, fill=fill_col, outline=outline_col, width=4)
+
+              # Clean seamless pointer tail
+              if tail_x is not None:
+                  p1 = (tail_x - 22, by1 - 3)
+                  p2 = (tail_x + 22, by1 - 3)
+                  p3 = (tip_x, by1 + 44)
+                  draw.polygon([p1, p2, p3], fill=fill_col)
+                  draw.line([p1, p3], fill=outline_col, width=4)
+                  draw.line([p2, p3], fill=outline_col, width=4)
+                  draw.line([(tail_x - 19, by1 - 2), (tail_x + 19, by1 - 2)], fill=fill_col, width=8)
+
+              ty = by0 + 18
+              for ln in lines:
+                  bbox = draw.textbbox((0, 0), ln, font=font, direction="rtl")
+                  lw = bbox[2] - bbox[0]
+                  tx = bx0 + (bw - lw) // 2
+                  draw.text((tx, ty), ln, font=font, fill=text_col, direction="rtl")
+                  ty += line_h
+
+              img.save(out_path)
 
           with open("build/job.json", encoding="utf-8") as f:
               job = json.load(f)
@@ -200,7 +363,6 @@ jobs:
           else:
               print("GEMINI_API_KEY secret is empty!")
 
-          # 2) Fallback: edge-tts -> gTTS
           if not tts_ok:
               voice_path = "build/voice.mp3"
               for voice in ["ar-EG-ShakirNeural", "ar-EG-SalmaNeural"]:
@@ -222,110 +384,78 @@ jobs:
           audio_dur = get_duration(voice_path)
           print(f"Audio duration: {audio_dur:.2f}s")
 
-          # 3) Load 3D Fruit Scenes from repo scenes/ folder
-          scene_files = []
-          for ext in ("*.jpg", "*.jpeg", "*.png", "*.webp"):
-              scene_files.extend(glob.glob(os.path.join("scenes", ext)))
-          scene_files = sorted(scene_files)
-          random.Random(ep).shuffle(scene_files)
-
-          if not scene_files:
-              unsplash_key = (os.environ.get("UNSPLASH_ACCESS_KEY") or "").strip()
-              if unsplash_key:
-                  for q in (job.get("stock_queries") or ["warm cafe night"])[:6]:
-                      try:
-                          r = requests.get(
-                              "https://api.unsplash.com/search/photos",
-                              params={"query": q, "per_page": 2, "orientation": "portrait", "client_id": unsplash_key},
-                              timeout=20,
-                          )
-                          if r.status_code == 200:
-                              for item in (r.json().get("results") or []):
-                                  u = item.get("urls", {}).get("regular")
-                                  if u:
-                                      p = f"build/un_{len(scene_files):02d}.jpg"
-                                      with open(p, "wb") as img_f:
-                                          img_f.write(requests.get(u, timeout=30).content)
-                                      scene_files.append(p)
-                                      break
-                      except Exception as e:
-                          print("Unsplash error:", e)
-
-          if not scene_files:
+          # 2) Verify available 3D scenes in repo
+          available_files = {p.replace("\\", "/") for ext in ("*.jpg", "*.jpeg", "*.png", "*.webp") for p in glob.glob(os.path.join("scenes", ext))}
+          if not available_files:
               raise RuntimeError("No scene images available in scenes/.")
 
-          print(f"Loaded {len(scene_files)} scene images.")
+          group_scene = next((sc for sc in SCENE_MAP if sc.get("is_group") and sc["file"] in available_files), None)
+          fallback_file = sorted(available_files)[0]
+          default_scene = group_scene or {"file": fallback_file, "left": [], "right": [], "keywords": []}
 
-          # 4) Animated Ken Burns clips (6s each, 1080x1920, 25fps)
-          clip_dur = 6.0
+          # 3) Map every spoken beat to the EXACT matching scene & speaking side!
+          beats = split_into_beats(text, max_words=7)
+          weights = [max(2, len(b)) for b in beats]
+          total_w = sum(weights)
+
+          timeline = []
+          cur_t = 0.0
+          cur_scene = default_scene
+          for b, w in zip(beats, weights):
+              dur = audio_dur * (w / total_w)
+              end_t = min(audio_dur, cur_t + dur)
+              sc, side = match_scene_and_side(b, available_files, cur_scene)
+              cur_scene = sc
+              timeline.append({
+                  "text": b,
+                  "start": cur_t,
+                  "end": end_t,
+                  "dur": max(0.4, end_t - cur_t),
+                  "scene": sc["file"],
+                  "side": side,
+              })
+              print(f"[{cur_t:5.2f}s-{end_t:5.2f}s] {os.path.basename(sc['file'])[-10:]} ({side:6s}) | {b}")
+              cur_t = end_t
+
+          # 4) Merge consecutive beats that use the SAME scene into smooth continuous Ken Burns clips
+          scene_segs = []
+          for item in timeline:
+              if scene_segs and scene_segs[-1]["scene"] == item["scene"]:
+                  scene_segs[-1]["dur"] += item["dur"]
+              else:
+                  scene_segs.append({"scene": item["scene"], "dur": item["dur"]})
+
           fps = 25
-          frames = int(clip_dur * fps)
-          needed = max(1, math.ceil(audio_dur / clip_dur))
           concat_lines = []
-          motion_patterns = [
-              f"scale=1280:2276:force_original_aspect_ratio=increase,crop=1080:1920,zoompan=z='min(zoom+0.0010,1.16)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps}",
-              f"scale=1280:2276:force_original_aspect_ratio=increase,crop=1080:1920,zoompan=z='if(lte(zoom,1.0),1.15,max(1.0,zoom-0.0010))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps}",
-              f"scale=1320:2346:force_original_aspect_ratio=increase,crop=1080:1920,zoompan=z='1.12':x='(iw-iw/zoom)*(on/{frames})':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps}",
-              f"scale=1320:2346:force_original_aspect_ratio=increase,crop=1080:1920,zoompan=z='1.12':x='(iw-iw/zoom)*(1-on/{frames})':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps}",
-          ]
-          for i in range(needed):
-              src = scene_files[i % len(scene_files)]
+          for i, seg in enumerate(scene_segs):
               dst = f"build/clip_{i:02d}.mp4"
-              vf = motion_patterns[i % len(motion_patterns)] + ",format=yuv420p"
-              run(["ffmpeg", "-y", "-loop", "1", "-i", src, "-vf", vf, "-t", str(clip_dur), "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", dst])
+              seg_dur = round(seg["dur"], 3)
+              frames = max(10, int(seg_dur * fps))
+              if i % 2 == 0:
+                  vf = f"scale=1280:2276:force_original_aspect_ratio=increase,crop=1080:1920,zoompan=z='min(zoom+0.0008,1.14)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps},format=yuv420p"
+              else:
+                  vf = f"scale=1280:2276:force_original_aspect_ratio=increase,crop=1080:1920,zoompan=z='if(lte(zoom,1.0),1.13,max(1.0,zoom-0.0008))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps},format=yuv420p"
+              run(["ffmpeg", "-y", "-loop", "1", "-i", seg["scene"], "-vf", vf, "-t", str(seg_dur), "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", dst])
               concat_lines.append(f"file '{os.path.abspath(dst)}'\n")
 
           with open("build/concat.txt", "w", encoding="utf-8") as f:
               f.writelines(concat_lines)
           run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "build/concat.txt", "-c", "copy", "build/raw_video.mp4"])
 
-          # 5) Zero-Box Arabic PNG Subtitles (Pillow + HarfBuzz/raqm at bottom y=1520)
+          # 5) Render comic speech bubbles (dialogue -> above speaker with tail, narrator -> bottom pill)
           font_path = find_arabic_font()
-          font = ImageFont.truetype(font_path, 48)
-          print("Subtitle font:", font_path)
-          words = text.split()
-          chunk_size = 5
-          chunks = [" ".join(words[i:i + chunk_size]) for i in range(0, len(words), chunk_size)] or [text]
-          weights = [max(1, len(c)) for c in chunks]
-          total_w = sum(weights)
-
-          png_items = []
-          cur_t = 0.0
-          for idx, (chunk, w) in enumerate(zip(chunks, weights)):
-              dur = audio_dur * (w / total_w)
-              end_t = min(audio_dur, cur_t + dur)
-              img = Image.new("RGBA", (1000, 220), (0, 0, 0, 0))
-              draw = ImageDraw.Draw(img)
-              lines = wrap_arabic(draw, chunk, font, 900)
-              line_h = 66
-              total_h = len(lines) * line_h
-              max_lw = max((draw.textbbox((0, 0), ln, font=font, direction="rtl")[2] for ln in lines), default=200)
-              box_w = min(980, max_lw + 64)
-              box_h = total_h + 34
-              bx0 = (1000 - box_w) // 2
-              by0 = (220 - box_h) // 2
-              draw.rounded_rectangle([bx0, by0, bx0 + box_w, by0 + box_h], radius=24, fill=(10, 10, 18, 200))
-              ty = by0 + 14
-              for ln in lines:
-                  bbox = draw.textbbox((0, 0), ln, font=font, direction="rtl")
-                  lw = bbox[2] - bbox[0]
-                  tx = (1000 - lw) // 2
-                  draw.text((tx, ty), ln, font=font, fill=(255, 255, 255, 255), direction="rtl")
-                  ty += line_h
-              p_path = f"build/sub_{idx:03d}.png"
-              img.save(p_path)
-              png_items.append((p_path, cur_t, end_t))
-              cur_t = end_t
-
-          # Build FFmpeg overlay filter graph safely via script file
+          font = ImageFont.truetype(font_path, 42)
           ff_inputs = ["-i", "build/raw_video.mp4", "-i", voice_path]
           filter_parts = []
           last_label = "[0:v]"
-          for idx, (p_path, st, en) in enumerate(png_items):
+          for idx, item in enumerate(timeline):
+              p_path = f"build/sub_{idx:03d}.png"
+              draw_speech_bubble(item["text"], item["side"], font, p_path)
               ff_inputs.extend(["-i", p_path])
               in_idx = idx + 2
               out_label = f"[v{idx}]"
-              filter_parts.append(f"{last_label}[{in_idx}:v]overlay=x=(W-w)/2:y=1520:enable='between(t,{st:.2f},{en:.2f})'{out_label}")
+              y_pos = 1500 if item["side"] == "center" else 440
+              filter_parts.append(f"{last_label}[{in_idx}:v]overlay=x=(W-w)/2:y={y_pos}:enable='between(t,{item['start']:.2f},{item['end']:.2f})'{out_label}")
               last_label = out_label
 
           filter_script = "build/filter.txt"
