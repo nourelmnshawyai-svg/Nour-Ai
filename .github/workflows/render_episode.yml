@@ -44,9 +44,9 @@ jobs:
       - name: Install FFmpeg, Noto Arabic Fonts & Pillow (raqm)
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y ffmpeg fonts-noto-core fontconfig libraqm-dev libharfbuzz-dev libfribidi-dev curl
+          sudo apt-get install -y ffmpeg fonts-noto-core fontconfig curl libraqm0 libfribidi0 libharfbuzz0b
           sudo fc-cache -fv
-          python3 -m pip install --upgrade pip pillow edge-tts gTTS requests
+          python3 -m pip install --upgrade pip Pillow edge-tts gTTS requests
 
       - name: Prepare episode payload
         env:
@@ -76,11 +76,12 @@ jobs:
                   "episode_number": int(os.environ.get("IN_EPISODE") or "1"),
                   "title": os.environ.get("IN_TITLE") or "مشاعر فاكهة",
                   "description": os.environ.get("IN_DESC") or "",
-                  "voice": (os.environ.get("IN_VOICE") or "ar-EG-ShakirNeural").strip(),
+                  "voice": (os.environ.get("IN_VOICE") or "Puck").strip(),
                   "voiceover": clean_text,
                   "stock_queries": queries if isinstance(queries, list) else [],
                   "callback_webhook_url": (os.environ.get("IN_WEBHOOK") or "").strip(),
               }, f, ensure_ascii=False, indent=2)
+          print("Payload prepared OK, script length:", len(clean_text))
           EOF
 
       - name: Render episode (Scenes + Gemini Egyptian TTS + Zero-Box PNG Subs)
@@ -105,55 +106,6 @@ jobs:
                   path
               ]).decode().strip()
               return float(out)
-
-          def try_gemini_tts(text, api_key, voice_name, out_mp3):
-              url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-tts:generateContent?key={api_key}"
-              payload = {
-                  "contents": [{
-                      "parts": [{
-                          "text": text,
-                          "speechMetadata": {
-                              "style": "Natural warm Egyptian Arabic Cairene accent, friendly expressive storytelling, clear pace"
-                          }
-                      }]
-                  }],
-                  "generationConfig": {
-                      "responseModalities": ["AUDIO"],
-                      "speechConfig": {
-                          "voiceConfig": {
-                              "prebuiltVoiceConfig": {"voiceName": voice_name}
-                          }
-                      }
-                  }
-              }
-              r = requests.post(url, json=payload, timeout=120)
-              if r.status_code != 200:
-                  print(f"Gemini TTS HTTP {r.status_code}: {r.text[:300]}")
-                  return False
-              data = r.json()
-              parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-              audio_b64 = None
-              for p in parts:
-                  inline = p.get("inlineData") or p.get("inline_data")
-                  if inline and inline.get("data"):
-                      audio_b64 = inline["data"]
-                      break
-              if not audio_b64:
-                  print("Gemini TTS returned no inline audio.")
-                  return False
-              raw_bytes = base64.b64decode(audio_b64)
-              wav_path = "build/voice_gem.wav"
-              if raw_bytes[:4] == b"RIFF":
-                  with open(wav_path, "wb") as f:
-                      f.write(raw_bytes)
-              else:
-                  with wave.open(wav_path, "wb") as wf:
-                      wf.setnchannels(1)
-                      wf.setsampwidth(2)
-                      wf.setframerate(24000)
-                      wf.writeframes(raw_bytes)
-              run(["ffmpeg", "-y", "-i", wav_path, "-ar", "44100", "-b:a", "192k", out_mp3])
-              return os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 5000
 
           def find_arabic_font():
               candidates = [
@@ -185,4 +137,236 @@ jobs:
               return lines[:2]
 
           with open("build/job.json", encoding="utf-8") as f:
-              job = json.load
+              job = json.load(f)
+
+          ep = job["episode_number"]
+          text = job["voiceover"]
+          if not text:
+              raise RuntimeError("Empty voiceover text received from n8n.")
+          with open("build/voice.txt", "w", encoding="utf-8") as f:
+              f.write(text)
+
+          # 1) Primary TTS: Gemini 3.8 Flash TTS (Natural Egyptian Arabic)
+          voice_path = "build/voice.wav"
+          tts_ok = False
+          gemini_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+          pref = (job.get("voice") or "").lower()
+          gemini_voice = "Aoede" if ("salma" in pref or "aoede" in pref) else "Puck"
+
+          if gemini_key:
+              url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-tts:generateContent?key={gemini_key}"
+              payload = {
+                  "contents": [{
+                      "parts": [{
+                          "text": text,
+                          "speechMetadata": {
+                              "style": "Speak naturally in warm, lively, modern Cairene Egyptian colloquial Arabic like a young Cairo storyteller on a fun YouTube Short. Expressive pacing, natural pauses, friendly energy."
+                          }
+                      }]
+                  }],
+                  "generationConfig": {
+                      "responseModalities": ["AUDIO"],
+                      "speechConfig": {
+                          "voiceConfig": {
+                              "prebuiltVoiceConfig": {"voiceName": gemini_voice}
+                          }
+                      }
+                  }
+              }
+              try:
+                  print(f"Trying gemini-3.8-flash-tts voice={gemini_voice}")
+                  r = requests.post(url, json=payload, timeout=120)
+                  if r.status_code == 200:
+                      data = r.json()
+                      part = data["candidates"][0]["content"]["parts"][0]
+                      b64_audio = part["inlineData"]["data"]
+                      raw_audio = base64.b64decode(b64_audio)
+                      if raw_audio[:4] == b"RIFF":
+                          with open(voice_path, "wb") as af:
+                              af.write(raw_audio)
+                      else:
+                          with wave.open(voice_path, "wb") as wf:
+                              wf.setnchannels(1)
+                              wf.setsampwidth(2)
+                              wf.setframerate(24000)
+                              wf.writeframes(raw_audio)
+                      if os.path.getsize(voice_path) > 5000:
+                          print(f"VOICE_ENGINE=gemini-3.8-flash-tts ({gemini_voice})")
+                          tts_ok = True
+                  else:
+                      print(f"Gemini TTS HTTP {r.status_code}: {r.text[:400]}")
+              except Exception as e:
+                  print("Gemini TTS error:", e)
+          else:
+              print("GEMINI_API_KEY secret is empty!")
+
+          # 2) Fallback: edge-tts -> gTTS
+          if not tts_ok:
+              voice_path = "build/voice.mp3"
+              for voice in ["ar-EG-ShakirNeural", "ar-EG-SalmaNeural"]:
+                  try:
+                      run(["edge-tts", "--voice", voice, "--rate=-4%", "--file", "build/voice.txt", "--write-media", voice_path])
+                      if os.path.exists(voice_path) and os.path.getsize(voice_path) > 5000:
+                          print(f"VOICE_ENGINE=edge-tts ({voice})")
+                          tts_ok = True
+                          break
+                  except Exception as e:
+                      print(f"edge-tts failed ({voice}): {e}")
+                      time.sleep(2)
+
+          if not tts_ok:
+              voice_path = "build/voice.mp3"
+              print("VOICE_ENGINE=gTTS_fallback (ar)")
+              gTTS(text=text, lang="ar", slow=False).save(voice_path)
+
+          audio_dur = get_duration(voice_path)
+          print(f"Audio duration: {audio_dur:.2f}s")
+
+          # 3) Load 3D Fruit Scenes from repo scenes/ folder
+          scene_files = []
+          for ext in ("*.jpg", "*.jpeg", "*.png", "*.webp"):
+              scene_files.extend(glob.glob(os.path.join("scenes", ext)))
+          scene_files = sorted(scene_files)
+          random.Random(ep).shuffle(scene_files)
+
+          if not scene_files:
+              unsplash_key = (os.environ.get("UNSPLASH_ACCESS_KEY") or "").strip()
+              if unsplash_key:
+                  for q in (job.get("stock_queries") or ["warm cafe night"])[:6]:
+                      try:
+                          r = requests.get(
+                              "https://api.unsplash.com/search/photos",
+                              params={"query": q, "per_page": 2, "orientation": "portrait", "client_id": unsplash_key},
+                              timeout=20,
+                          )
+                          if r.status_code == 200:
+                              for item in (r.json().get("results") or []):
+                                  u = item.get("urls", {}).get("regular")
+                                  if u:
+                                      p = f"build/un_{len(scene_files):02d}.jpg"
+                                      with open(p, "wb") as img_f:
+                                          img_f.write(requests.get(u, timeout=30).content)
+                                      scene_files.append(p)
+                                      break
+                      except Exception as e:
+                          print("Unsplash error:", e)
+
+          if not scene_files:
+              raise RuntimeError("No scene images available in scenes/.")
+
+          print(f"Loaded {len(scene_files)} scene images.")
+
+          # 4) Animated Ken Burns clips (6s each, 1080x1920, 25fps)
+          clip_dur = 6.0
+          fps = 25
+          frames = int(clip_dur * fps)
+          needed = max(1, math.ceil(audio_dur / clip_dur))
+          concat_lines = []
+          motion_patterns = [
+              f"scale=1280:2276:force_original_aspect_ratio=increase,crop=1080:1920,zoompan=z='min(zoom+0.0010,1.16)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps}",
+              f"scale=1280:2276:force_original_aspect_ratio=increase,crop=1080:1920,zoompan=z='if(lte(zoom,1.0),1.15,max(1.0,zoom-0.0010))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps}",
+              f"scale=1320:2346:force_original_aspect_ratio=increase,crop=1080:1920,zoompan=z='1.12':x='(iw-iw/zoom)*(on/{frames})':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps}",
+              f"scale=1320:2346:force_original_aspect_ratio=increase,crop=1080:1920,zoompan=z='1.12':x='(iw-iw/zoom)*(1-on/{frames})':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps}",
+          ]
+          for i in range(needed):
+              src = scene_files[i % len(scene_files)]
+              dst = f"build/clip_{i:02d}.mp4"
+              vf = motion_patterns[i % len(motion_patterns)] + ",format=yuv420p"
+              run(["ffmpeg", "-y", "-loop", "1", "-i", src, "-vf", vf, "-t", str(clip_dur), "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", dst])
+              concat_lines.append(f"file '{os.path.abspath(dst)}'\n")
+
+          with open("build/concat.txt", "w", encoding="utf-8") as f:
+              f.writelines(concat_lines)
+          run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "build/concat.txt", "-c", "copy", "build/raw_video.mp4"])
+
+          # 5) Zero-Box Arabic PNG Subtitles (Pillow + HarfBuzz/raqm at bottom y=1520)
+          font_path = find_arabic_font()
+          font = ImageFont.truetype(font_path, 48)
+          print("Subtitle font:", font_path)
+          words = text.split()
+          chunk_size = 5
+          chunks = [" ".join(words[i:i + chunk_size]) for i in range(0, len(words), chunk_size)] or [text]
+          weights = [max(1, len(c)) for c in chunks]
+          total_w = sum(weights)
+
+          png_items = []
+          cur_t = 0.0
+          for idx, (chunk, w) in enumerate(zip(chunks, weights)):
+              dur = audio_dur * (w / total_w)
+              end_t = min(audio_dur, cur_t + dur)
+              img = Image.new("RGBA", (1000, 220), (0, 0, 0, 0))
+              draw = ImageDraw.Draw(img)
+              lines = wrap_arabic(draw, chunk, font, 900)
+              line_h = 66
+              total_h = len(lines) * line_h
+              max_lw = max((draw.textbbox((0, 0), ln, font=font, direction="rtl")[2] for ln in lines), default=200)
+              box_w = min(980, max_lw + 64)
+              box_h = total_h + 34
+              bx0 = (1000 - box_w) // 2
+              by0 = (220 - box_h) // 2
+              draw.rounded_rectangle([bx0, by0, bx0 + box_w, by0 + box_h], radius=24, fill=(10, 10, 18, 200))
+              ty = by0 + 14
+              for ln in lines:
+                  bbox = draw.textbbox((0, 0), ln, font=font, direction="rtl")
+                  lw = bbox[2] - bbox[0]
+                  tx = (1000 - lw) // 2
+                  draw.text((tx, ty), ln, font=font, fill=(255, 255, 255, 255), direction="rtl")
+                  ty += line_h
+              p_path = f"build/sub_{idx:03d}.png"
+              img.save(p_path)
+              png_items.append((p_path, cur_t, end_t))
+              cur_t = end_t
+
+          # Build FFmpeg overlay filter graph safely via script file
+          ff_inputs = ["-i", "build/raw_video.mp4", "-i", voice_path]
+          filter_parts = []
+          last_label = "[0:v]"
+          for idx, (p_path, st, en) in enumerate(png_items):
+              ff_inputs.extend(["-i", p_path])
+              in_idx = idx + 2
+              out_label = f"[v{idx}]"
+              filter_parts.append(f"{last_label}[{in_idx}:v]overlay=x=(W-w)/2:y=1520:enable='between(t,{st:.2f},{en:.2f})'{out_label}")
+              last_label = out_label
+
+          filter_script = "build/filter.txt"
+          with open(filter_script, "w", encoding="utf-8") as f:
+              f.write(";".join(filter_parts))
+
+          out_mp4 = f"build/episode_{ep:02d}.mp4"
+          cmd = [
+              "ffmpeg", "-y",
+              *ff_inputs,
+              "-filter_complex_script", filter_script,
+              "-map", last_label, "-map", "1:a:0",
+              "-shortest",
+              "-c:v", "libx264", "-preset", "medium", "-crf", "22",
+              "-c:a", "aac", "-b:a", "192k",
+              "-movflags", "+faststart",
+              out_mp4
+          ]
+          run(cmd)
+          print(f"FINAL_MP4={out_mp4} SIZE={os.path.getsize(out_mp4)} bytes")
+          EOF
+
+      - name: Send final MP4 to n8n Cloud Webhook
+        run: |
+          python3 - << 'EOF'
+          import json, subprocess
+          with open("build/job.json", encoding="utf-8") as f:
+              job = json.load(f)
+          ep = job["episode_number"]
+          mp4 = f"build/episode_{ep:02d}.mp4"
+          url = job["callback_webhook_url"]
+          if not url:
+              raise RuntimeError("Missing callback_webhook_url")
+          cmd = [
+              "curl", "-sS", "-f", "-X", "POST", url,
+              "-F", f"episode_number={ep}",
+              "-F", f"title={job['title']}",
+              "-F", f"description={job['description']}",
+              "-F", f"data=@{mp4};type=video/mp4",
+          ]
+          print("Posting MP4 to webhook:", url)
+          subprocess.run(cmd, check=True)
+          print("Webhook delivery OK!")
+          EOF
