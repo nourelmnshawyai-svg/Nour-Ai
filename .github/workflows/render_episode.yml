@@ -16,7 +16,7 @@ on:
         required: false
         type: string
       voice:
-        description: "Preferred edge-tts voice"
+        description: "Preferred voice"
         required: false
         type: string
       voiceover_b64:
@@ -41,14 +41,12 @@ jobs:
       - name: Checkout repository (load character scenes)
         uses: actions/checkout@v4
 
-      - name: Install FFmpeg & Static Arabic Fonts (Noto Sans Arabic)
+      - name: Install FFmpeg, Noto Arabic Fonts & Pillow (raqm)
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y ffmpeg fonts-noto-core fontconfig curl
-          sudo rm -f /usr/share/fonts/truetype/cairo/Cairo.ttf || true
+          sudo apt-get install -y ffmpeg fonts-noto-core fontconfig libraqm-dev libharfbuzz-dev libfribidi-dev curl
           sudo fc-cache -fv
-          fc-list :lang=ar | grep -i "Noto Sans Arabic" | head -n 5 || true
-          python3 -m pip install --upgrade pip edge-tts gTTS requests
+          python3 -m pip install --upgrade pip pillow edge-tts gTTS requests
 
       - name: Prepare episode payload
         env:
@@ -85,16 +83,18 @@ jobs:
               }, f, ensure_ascii=False, indent=2)
           EOF
 
-      - name: Render episode (Character Scenes + Egyptian TTS + Clean Arabic Subs)
+      - name: Render episode (Scenes + Gemini Egyptian TTS + Zero-Box PNG Subs)
         env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           UNSPLASH_ACCESS_KEY: ${{ secrets.UNSPLASH_ACCESS_KEY || secrets.PEXELS_API_KEY }}
         run: |
           python3 - << 'EOF'
-          import glob, json, math, os, random, subprocess, time, requests
+          import base64, glob, json, math, os, random, subprocess, time, wave, requests
           from gtts import gTTS
+          from PIL import Image, ImageDraw, ImageFont
 
           def run(cmd):
-              print("RUN:", " ".join(cmd))
+              print("RUN:", " ".join(cmd[:12]), "..." if len(cmd) > 12 else "")
               subprocess.run(cmd, check=True)
 
           def get_duration(path):
@@ -106,203 +106,83 @@ jobs:
               ]).decode().strip()
               return float(out)
 
-          def fmt_srt(sec):
-              sec = max(0.0, sec)
-              h = int(sec // 3600)
-              m = int((sec % 3600) // 60)
-              s = int(sec % 60)
-              ms = int((sec - int(sec)) * 1000)
-              return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+          def try_gemini_tts(text, api_key, voice_name, out_mp3):
+              url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-tts:generateContent?key={api_key}"
+              payload = {
+                  "contents": [{
+                      "parts": [{
+                          "text": text,
+                          "speechMetadata": {
+                              "style": "Natural warm Egyptian Arabic Cairene accent, friendly expressive storytelling, clear pace"
+                          }
+                      }]
+                  }],
+                  "generationConfig": {
+                      "responseModalities": ["AUDIO"],
+                      "speechConfig": {
+                          "voiceConfig": {
+                              "prebuiltVoiceConfig": {"voiceName": voice_name}
+                          }
+                      }
+                  }
+              }
+              r = requests.post(url, json=payload, timeout=120)
+              if r.status_code != 200:
+                  print(f"Gemini TTS HTTP {r.status_code}: {r.text[:300]}")
+                  return False
+              data = r.json()
+              parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+              audio_b64 = None
+              for p in parts:
+                  inline = p.get("inlineData") or p.get("inline_data")
+                  if inline and inline.get("data"):
+                      audio_b64 = inline["data"]
+                      break
+              if not audio_b64:
+                  print("Gemini TTS returned no inline audio.")
+                  return False
+              raw_bytes = base64.b64decode(audio_b64)
+              wav_path = "build/voice_gem.wav"
+              if raw_bytes[:4] == b"RIFF":
+                  with open(wav_path, "wb") as f:
+                      f.write(raw_bytes)
+              else:
+                  with wave.open(wav_path, "wb") as wf:
+                      wf.setnchannels(1)
+                      wf.setsampwidth(2)
+                      wf.setframerate(24000)
+                      wf.writeframes(raw_bytes)
+              run(["ffmpeg", "-y", "-i", wav_path, "-ar", "44100", "-b:a", "192k", out_mp3])
+              return os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 5000
 
-          def write_short_srt(text, total_dur, out_path, words_per_cue=5):
-              words = text.split()
-              chunks = [
-                  " ".join(words[i:i + words_per_cue])
-                  for i in range(0, len(words), words_per_cue)
+          def find_arabic_font():
+              candidates = [
+                  "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
+                  "/usr/share/fonts/truetype/noto/NotoKufiArabic-Bold.ttf",
+                  "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Bold.ttf",
               ]
-              if not chunks:
-                  chunks = [text]
-              weights = [max(1, len(c)) for c in chunks]
-              total_w = sum(weights)
-              cur = 0.0
-              lines = []
-              for idx, (chunk, w) in enumerate(zip(chunks, weights), start=1):
-                  dur = total_dur * (w / total_w)
-                  end = min(total_dur, cur + dur)
-                  lines.append(f"{idx}\n{fmt_srt(cur)} --> {fmt_srt(end)}\n{chunk}\n")
-                  cur = end
-              with open(out_path, "w", encoding="utf-8") as f:
-                  f.write("\n".join(lines))
+              for c in candidates:
+                  if os.path.exists(c):
+                      return c
+              matches = glob.glob("/usr/share/fonts/**/*Arabic*Bold*.ttf", recursive=True)
+              if matches:
+                  return matches[0]
+              raise RuntimeError("No static Arabic font found!")
+
+          def wrap_arabic(draw, text, font, max_w):
+              words = text.split()
+              lines, cur = [], ""
+              for w in words:
+                  test = (cur + " " + w).strip()
+                  bbox = draw.textbbox((0, 0), test, font=font, direction="rtl")
+                  if bbox[2] - bbox[0] <= max_w or not cur:
+                      cur = test
+                  else:
+                      lines.append(cur)
+                      cur = w
+              if cur:
+                  lines.append(cur)
+              return lines[:2]
 
           with open("build/job.json", encoding="utf-8") as f:
-              job = json.load(f)
-
-          ep = job["episode_number"]
-          text = job["voiceover"]
-          if not text:
-              raise RuntimeError("Empty voiceover text received from n8n.")
-          with open("build/voice.txt", "w", encoding="utf-8") as f:
-              f.write(text)
-
-          first_voice = job.get("voice") or "ar-EG-ShakirNeural"
-          second_voice = "ar-EG-SalmaNeural" if "Shakir" in first_voice else "ar-EG-ShakirNeural"
-          tts_ok = False
-          for voice in [first_voice, second_voice]:
-              for attempt in range(2):
-                  try:
-                      print(f"Trying edge-tts voice={voice} attempt={attempt+1}")
-                      run([
-                          "edge-tts",
-                          "--voice", voice,
-                          "--rate=-4%",
-                          "--file", "build/voice.txt",
-                          "--write-media", "build/voice.mp3"
-                      ])
-                      if os.path.exists("build/voice.mp3") and os.path.getsize("build/voice.mp3") > 5000:
-                          print(f"VOICE_ENGINE=edge-tts ({voice})")
-                          tts_ok = True
-                          break
-                  except Exception as e:
-                      print(f"edge-tts failed ({voice} #{attempt+1}): {e}")
-                      time.sleep(3)
-              if tts_ok:
-                  break
-
-          if not tts_ok:
-              print("VOICE_ENGINE=gTTS_fallback (ar)")
-              gTTS(text=text, lang="ar", slow=False).save("build/voice.mp3")
-
-          audio_dur = get_duration("build/voice.mp3")
-          print(f"Audio duration: {audio_dur:.2f}s")
-          write_short_srt(text, audio_dur, "build/subs.srt", words_per_cue=5)
-
-          scene_files = []
-          for ext in ("*.jpg", "*.jpeg", "*.png", "*.webp"):
-              scene_files.extend(glob.glob(os.path.join("scenes", ext)))
-          scene_files = sorted(scene_files)
-          random.Random(ep).shuffle(scene_files)
-
-          if not scene_files:
-              print("No images in scenes/ — falling back to Unsplash.")
-              unsplash_key = (os.environ.get("UNSPLASH_ACCESS_KEY") or "").strip()
-              if unsplash_key:
-                  for q in (job.get("stock_queries") or ["warm cafe night lights", "cozy street evening"])[:6]:
-                      try:
-                          r = requests.get(
-                              "https://api.unsplash.com/search/photos",
-                              params={"query": q, "per_page": 2, "orientation": "portrait", "client_id": unsplash_key},
-                              timeout=20,
-                          )
-                          if r.status_code == 200:
-                              for item in (r.json().get("results") or []):
-                                  u = item.get("urls", {}).get("regular")
-                                  if u:
-                                      p = f"build/un_{len(scene_files):02d}.jpg"
-                                      with open(p, "wb") as img_f:
-                                          img_f.write(requests.get(u, timeout=30).content)
-                                      scene_files.append(p)
-                                      break
-                      except Exception as e:
-                          print("Unsplash error:", e)
-
-          if not scene_files:
-              raise RuntimeError("No scene images available. Upload character images to scenes/ in GitHub.")
-
-          print(f"Loaded {len(scene_files)} scene images:", scene_files)
-
-          clip_dur = 6.0
-          fps = 25
-          frames = int(clip_dur * fps)
-          needed = max(1, math.ceil(audio_dur / clip_dur))
-          concat_lines = []
-
-          motion_patterns = [
-              f"scale=1280:2276:force_original_aspect_ratio=increase,crop=1080:1920,"
-              f"zoompan=z='min(zoom+0.0010,1.16)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps}",
-              f"scale=1280:2276:force_original_aspect_ratio=increase,crop=1080:1920,"
-              f"zoompan=z='if(lte(zoom,1.0),1.15,max(1.0,zoom-0.0010))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps}",
-              f"scale=1320:2346:force_original_aspect_ratio=increase,crop=1080:1920,"
-              f"zoompan=z='1.12':x='(iw-iw/zoom)*(on/{frames})':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps}",
-              f"scale=1320:2346:force_original_aspect_ratio=increase,crop=1080:1920,"
-              f"zoompan=z='1.12':x='(iw-iw/zoom)*(1-on/{frames})':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps}",
-          ]
-
-          for i in range(needed):
-              src = scene_files[i % len(scene_files)]
-              dst = f"build/clip_{i:02d}.mp4"
-              vf = motion_patterns[i % len(motion_patterns)] + ",format=yuv420p"
-              run([
-                  "ffmpeg", "-y",
-                  "-loop", "1", "-i", src,
-                  "-vf", vf,
-                  "-t", str(clip_dur),
-                  "-an",
-                  "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                  dst
-              ])
-              concat_lines.append(f"file '{os.path.abspath(dst)}'\n")
-
-          with open("build/concat.txt", "w", encoding="utf-8") as f:
-              f.writelines(concat_lines)
-
-          run([
-              "ffmpeg", "-y",
-              "-f", "concat", "-safe", "0", "-i", "build/concat.txt",
-              "-c", "copy",
-              "build/raw_video.mp4"
-          ])
-
-          sub_style = (
-              "FontName=Noto Sans Arabic,"
-              "FontSize=19,"
-              "Bold=1,"
-              "PrimaryColour=&H00FFFFFF,"
-              "OutlineColour=&H00000000,"
-              "BackColour=&H99000000,"
-              "BorderStyle=4,"
-              "Outline=2,"
-              "Shadow=0,"
-              "Alignment=2,"
-              "MarginV=110,"
-              "MarginL=45,"
-              "MarginR=45"
-          )
-
-          out_mp4 = f"build/episode_{ep:02d}.mp4"
-          run([
-              "ffmpeg", "-y",
-              "-i", "build/raw_video.mp4",
-              "-i", "build/voice.mp3",
-              "-vf", f"subtitles=build/subs.srt:force_style='{sub_style}'",
-              "-map", "0:v:0", "-map", "1:a:0",
-              "-shortest",
-              "-c:v", "libx264", "-preset", "medium", "-crf", "22",
-              "-c:a", "aac", "-b:a", "192k",
-              "-movflags", "+faststart",
-              out_mp4
-          ])
-          print(f"FINAL_MP4={out_mp4} SIZE={os.path.getsize(out_mp4)} bytes")
-          EOF
-
-      - name: Send final MP4 to n8n Cloud Webhook
-        run: |
-          python3 - << 'EOF'
-          import json, subprocess
-          with open("build/job.json", encoding="utf-8") as f:
-              job = json.load(f)
-          ep = job["episode_number"]
-          mp4 = f"build/episode_{ep:02d}.mp4"
-          url = job["callback_webhook_url"]
-          if not url:
-              raise RuntimeError("Missing callback_webhook_url")
-          cmd = [
-              "curl", "-sS", "-f", "-X", "POST", url,
-              "-F", f"episode_number={ep}",
-              "-F", f"title={job['title']}",
-              "-F", f"description={job['description']}",
-              "-F", f"data=@{mp4};type=video/mp4",
-          ]
-          print("Posting MP4 to webhook:", url)
-          subprocess.run(cmd, check=True)
-          print("Webhook delivery OK!")
-          EOF
+              job = json.load
