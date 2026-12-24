@@ -928,4 +928,218 @@ jobs:
                   canvas = Image.alpha_composite(canvas, shadow)
                   canvas.paste(fg, (pad_x, fy), mask)
                   border = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-                  ImageDraw.Draw(border).rounded_
+                  ImageDraw.Draw(border).rounded_rectangle([pad_x, fy, pad_x + fw, fy + fh], radius=28, outline=(242, 198, 78, 235), width=4)
+                  canvas = Image.alpha_composite(canvas, border)
+                  canvas.save(out_fg)
+                  return True
+              else:
+                  s = max(W / sw, H / sh)
+                  fg = im.resize((int(sw * s) + 2, int(sh * s) + 2), Image.LANCZOS)
+                  fg = fg.crop(((fg.width - W) // 2, (fg.height - H) // 2, (fg.width - W) // 2 + W, (fg.height - H) // 2 + H))
+                  fg.save(out_bg, quality=95)
+                  return False
+
+          xfade_dur = 0.40
+          fps = 25
+          clips = []
+          durs = []
+          for idx_clip, (seg, mi) in enumerate(zip(segments, matched_indices)):
+              src = media_files[mi]
+              ext = os.path.splitext(src)[1].lower()
+              seg_dur = round(seg["dur"] + (xfade_dur if idx_clip < len(segments) - 1 else 0.25), 3)
+              dst = f"build/ad_clip_{idx_clip:02d}.mp4"
+              if ext in VID_EXT:
+                  vf = f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps={fps},format=yuv420p"
+                  run(["ffmpeg", "-y", "-stream_loop", "-1", "-i", src, "-vf", vf, "-t", str(seg_dur), "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", dst])
+              else:
+                  bg_png = f"build/bg_{idx_clip:02d}.png"
+                  fg_png = f"build/fg_{idx_clip:02d}.png"
+                  is_parallax = make_luxury_layers(src, bg_png, fg_png)
+                  frames = max(12, int(seg_dur * fps))
+                  # Alternating blurred-background zoom IN (even clips) vs zoom OUT (odd clips) for luxury cinematic depth!
+                  if idx_clip % 2 == 0:
+                      bg_z = f"min(1.00+0.12*(on/{frames}),1.12)"
+                  else:
+                      bg_z = f"max(1.12-0.12*(on/{frames}),1.00)"
+                  if is_parallax:
+                      fg_z = f"min(1.00+0.035*(on/{frames}),1.035)" if idx_clip % 2 == 0 else f"max(1.035-0.035*(on/{frames}),1.00)"
+                      fc = (
+                          f"[0:v]scale=1240:2204:force_original_aspect_ratio=increase,crop=1080:1920,"
+                          f"zoompan=z='{bg_z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps}[bg];"
+                          f"[1:v]format=rgba,scale=1080:1920,"
+                          f"zoompan=z='{fg_z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps}[fg];"
+                          f"[bg][fg]overlay=x=0:y=0:format=auto,format=yuv420p[out]"
+                      )
+                      run(["ffmpeg", "-y", "-i", bg_png, "-i", fg_png, "-filter_complex", fc, "-map", "[out]", "-t", str(seg_dur), "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", dst])
+                  else:
+                      vf = f"scale=1200:2134:force_original_aspect_ratio=increase,crop=1080:1920,zoompan=z='{bg_z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps},format=yuv420p"
+                      run(["ffmpeg", "-y", "-i", bg_png, "-vf", vf, "-t", str(seg_dur), "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", dst])
+              clips.append(dst)
+              durs.append(seg_dur)
+              if idx_clip >= 22:
+                  break
+
+          if len(clips) == 1:
+              run(["ffmpeg", "-y", "-i", clips[0], "-c", "copy", "build/main_raw.mp4"])
+          else:
+              xf_in = []
+              for c in clips:
+                  xf_in.extend(["-i", c])
+              xf_parts = []
+              prev = "[0:v]"
+              offset = durs[0] - xfade_dur
+              for i in range(1, len(clips)):
+                  out_l = f"[xf{i}]"
+                  xf_parts.append(f"{prev}[{i}:v]xfade=transition=fade:duration={xfade_dur}:offset={max(0.1, offset):.3f}{out_l}")
+                  prev = out_l
+                  offset += durs[i] - xfade_dur
+              with open("build/xfade.txt", "w", encoding="utf-8") as f:
+                  f.write(";".join(xf_parts))
+              run(["ffmpeg", "-y", *xf_in, "-filter_complex_script", "build/xfade.txt", "-map", prev, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "build/main_raw.mp4"])
+
+          # 6) Overlay Auto-Wrapped Top Gold Badge + Bottom Crisp Arabic Captions (only during voiceover)
+          font_path = find_arabic_font()
+          lat_font_path = find_latin_font()
+          cal_fonts = find_calligraphy_fonts()
+          print("CALLIGRAPHY_FONTS:", cal_fonts)
+          f_lg = ImageFont.truetype(font_path, 64)
+          f_md = ImageFont.truetype(font_path, 48)
+          f_sm = ImageFont.truetype(font_path, 40)
+          f_xs = ImageFont.truetype(font_path, 34)
+          l_lg = ImageFont.truetype(lat_font_path, 52)
+          l_md = ImageFont.truetype(lat_font_path, 40)
+          l_sm = ImageFont.truetype(lat_font_path, 34)
+          l_xs = ImageFont.truetype(lat_font_path, 28)
+
+          hdr_title_png = "build/hdr_title.png"
+          hdr_tag_png = "build/hdr_tag.png"
+          hdr_stats_png = "build/hdr_stats.png"
+          line_y, has_tag, has_stats = make_header_layers(job["title"], job["badge"], job["price_line"], font_path, lat_font_path, hdr_title_png, hdr_tag_png, hdr_stats_png)
+
+          # Sync Hero Stat Cards entrance to the EXACT moment the voiceover first mentions a number/price/installment!
+          stats_t = 1.9
+          for s in segments:
+              if s.get("text") != "[musical interlude]" and re.search(r'[0-9٠-٩]|مقدم|تقسيط|مليون|ألف|سعر|سنوات|سنين', s.get("text", "")):
+                  stats_t = max(1.6, float(s["start"]))
+                  break
+          print(f"KINETIC_TIMINGS: title=0.10s | tagline=0.85s | stats={stats_t:.2f}s (has_tag={has_tag}, has_stats={has_stats})")
+
+          words = text.split()
+          chunks = [" ".join(words[i:i + 5]) for i in range(0, len(words), 5)] or [text]
+          weights = [max(2, len(c)) for c in chunks]
+          tot_w = sum(weights)
+
+          # Smooth ease-out kinetic entrances for each layer (Title drops in -> Tagline glides up -> Stats glide up on spoken cue!)
+          ff_inputs = [
+              "-i", "build/main_raw.mp4",
+              "-i", mixed_audio,
+              "-i", hdr_title_png,
+              "-i", hdr_tag_png,
+              "-i", hdr_stats_png,
+          ]
+          y_tag = line_y + 10
+          y_stats = line_y + 134
+          filter_parts = [
+              "[0:v][2:v]overlay=x=(W-w)/2:y='-34*(1-min(max(t-0.10,0)/0.45,1))':enable='gte(t,0.10)'[vh1]",
+          ]
+          last_label = "[vh1]"
+          if has_tag:
+              filter_parts.append(f"{last_label}[3:v]overlay=x=(W-w)/2:y='{y_tag}+28*(1-min(max(t-0.85,0)/0.45,1))':enable='gte(t,0.85)'[vh2]")
+              last_label = "[vh2]"
+          if has_stats:
+              filter_parts.append(f"{last_label}[4:v]overlay=x=(W-w)/2:y='{y_stats}+32*(1-min(max(t-{stats_t:.2f},0)/0.45,1))':enable='gte(t,{stats_t:.2f})'[vh3]")
+              last_label = "[vh3]"
+
+          # 4 alternating classic positions & kinetic slide directions (synced with voice & music!)
+          cur_t = 0.0
+          for idx, (ch, w) in enumerate(zip(chunks, weights)):
+              dur = audio_dur * (w / tot_w)
+              end_t = min(audio_dur, cur_t + dur)
+              sub_png = f"build/sub_{idx:03d}.png"
+              style_i = idx % 4
+              make_caption_png(ch, f_md, l_md, sub_png, style_idx=idx, cal_fonts=cal_fonts)
+              ff_inputs.extend(["-i", sub_png])
+              in_idx = idx + 5
+              out_label = f"[v{idx}]"
+              p_expr = f"min(max(t-{cur_t:.2f},0)/0.28,1)"
+              if style_i == 0:
+                  # Center classic: glides smoothly UP
+                  ox, oy = "(W-w)/2", f"1460+30*(1-{p_expr})"
+              elif style_i == 1:
+                  # Right editorial: glides smoothly IN from right
+                  ox, oy = f"(W-w)/2+48*(1-{p_expr})", "1395"
+              elif style_i == 2:
+                  # Magazine stacked hero: glides gently DOWN into lower-middle focus
+                  ox, oy = "(W-w)/2", f"1275-26*(1-{p_expr})"
+              else:
+                  # Left luxury callout: glides smoothly IN from left
+                  ox, oy = f"(W-w)/2-48*(1-{p_expr})", "1430"
+              filter_parts.append(f"{last_label}[{in_idx}:v]overlay=x='{ox}':y='{oy}':enable='between(t,{cur_t:.2f},{end_t:.2f})'{out_label}")
+              last_label = out_label
+              cur_t = end_t
+
+          with open("build/filter.txt", "w", encoding="utf-8") as f:
+              f.write(";".join(filter_parts))
+
+          run([
+              "ffmpeg", "-y",
+              *ff_inputs,
+              "-filter_complex_script", "build/filter.txt",
+              "-map", last_label, "-map", "1:a:0",
+              "-t", f"{target_main_dur:.3f}",
+              "-c:v", "libx264", "-preset", "medium", "-crf", "22",
+              "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+              "-movflags", "+faststart",
+              "build/main_ad.mp4"
+          ])
+
+          # 7) Create 4-second Luxury WhatsApp End Card & append cleanly
+          end_png = "build/end_card.png"
+          make_end_card(job["title"], job["price_line"], job["whatsapp"], f_lg, f_md, f_sm, l_lg, l_md, l_sm, end_png)
+          run([
+              "ffmpeg", "-y",
+              "-loop", "1", "-i", end_png,
+              "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+              "-t", str(int(end_card_dur)),
+              "-vf", f"fps={fps},format=yuv420p",
+              "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+              "-c:a", "aac", "-b:a", "192k",
+              "-shortest",
+              "build/end_card.mp4"
+          ])
+
+          with open("build/final_list.txt", "w", encoding="utf-8") as f:
+              f.write(f"file '{os.path.abspath('build/main_ad.mp4')}'\n")
+              f.write(f"file '{os.path.abspath('build/end_card.mp4')}'\n")
+
+          out_mp4 = "build/final_ad.mp4"
+          run([
+              "ffmpeg", "-y",
+              "-f", "concat", "-safe", "0", "-i", "build/final_list.txt",
+              "-c:v", "libx264", "-preset", "medium", "-crf", "22",
+              "-c:a", "aac", "-b:a", "192k",
+              "-movflags", "+faststart",
+              out_mp4
+          ])
+          print(f"FINAL_AD={out_mp4} DUR={get_duration(out_mp4):.2f}s SIZE={os.path.getsize(out_mp4)} bytes")
+          EOF
+
+      - name: Send final Ad MP4 to n8n Cloud Webhook
+        run: |
+          python3 - << 'EOF'
+          import json, subprocess
+          with open("build/ad_job.json", encoding="utf-8") as f:
+              job = json.load(f)
+          url = job["callback_webhook_url"]
+          if not url:
+              raise RuntimeError("Missing callback_webhook_url")
+          cmd = [
+              "curl", "-sS", "-f", "-X", "POST", url,
+              "-F", f"title={job['title']}",
+              "-F", f"description={job['description']}",
+              "-F", "data=@build/final_ad.mp4;type=video/mp4",
+          ]
+          print("Posting Ad MP4 to webhook:", url)
+          subprocess.run(cmd, check=True)
+          print("Webhook delivery OK!")
+          EOF
