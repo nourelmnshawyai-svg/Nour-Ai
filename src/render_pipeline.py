@@ -25,36 +25,45 @@ def get_fonts(size: int):
     en_font = ImageFont.truetype(EN_FONT_PATH, size) if os.path.exists(EN_FONT_PATH) else ImageFont.load_default()
     return ar_font, en_font
 
-def format_arabic(text: str) -> str:
+def format_arabic_run(text: str) -> str:
     try:
         import arabic_reshaper
         from bidi.algorithm import get_display
-        return get_display(arabic_reshaper.reshape(text))
+        shaped = arabic_reshaper.reshape(text)
+        return get_display(shaped)
     except Exception:
         return text
 
 def draw_mixed_text(draw: ImageDraw.ImageDraw, center_xy: tuple, text: str, size: int, fill: tuple, scale: float = 1.0):
     eff_size = max(16, int(size * scale))
     ar_font, en_font = get_fonts(eff_size)
-    shaped = format_arabic(text)
-    tokens = re.findall(
-        r'[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+|[^\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+',
-        shaped
-    )
-    items = []
+    
+    # تقسيم النص لكتل عربية وإنجليزية بدقة لمنع عكس التشكيل
+    pattern = r'([\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF\s]+|[^\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+)'
+    raw_runs = re.findall(pattern, text)
+    processed_runs = []
     total_w = 0
-    for tok in tokens:
-        is_ar = bool(re.search(r'[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]', tok))
-        fnt = ar_font if is_ar else en_font
-        bbox = draw.textbbox((0, 0), tok, font=fnt)
+
+    for run in raw_runs:
+        if not run.strip():
+            continue
+        is_ar = bool(re.search(r'[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]', run))
+        if is_ar:
+            display_text = format_arabic_run(run)
+            fnt = ar_font
+        else:
+            display_text = run
+            fnt = en_font
+            
+        bbox = draw.textbbox((0, 0), display_text, font=fnt)
         w = bbox[2] - bbox[0]
-        items.append((tok, fnt, w))
+        processed_runs.append((display_text, fnt, w, is_ar))
         total_w += w
 
     cx, cy = center_xy
     cur_x = cx - total_w // 2
-    for tok, fnt, w in items:
-        draw.text((cur_x, cy), tok, fill=fill, font=fnt, anchor="lm")
+    for display_text, fnt, w, is_ar in processed_runs:
+        draw.text((cur_x, cy), display_text, fill=fill, font=fnt, anchor="lm")
         cur_x += w
 
 def get_audio_duration(path: Path) -> float:
@@ -322,11 +331,9 @@ def main():
             if p.is_file() and p.suffix.lower() in valid_exts and not p.name.startswith("logo")
         ])
     else:
-        print(f"[WARN] Media folder '{assets_dir}' not found. Creating fallback backgrounds...")
         raw_imgs = generate_fallback_backgrounds(assets_dir, count=4)
 
     if not raw_imgs:
-        print(f"[WARN] No images in '{assets_dir}'. Generating fallback backgrounds...")
         raw_imgs = generate_fallback_backgrounds(work_dir / "fallback_media", count=4)
 
     scripts = [
