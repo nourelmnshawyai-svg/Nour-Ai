@@ -1,0 +1,40 @@
+{
+  "real_estate_shops": {
+    "label": "محلات تجارية وإداري وعيادات",
+    "intro_preset": "map_pin_intro",
+    "text_style": "split_tag",
+    "audio_track": "upbeat_reel.mp3",
+    "outro_audio_mode": "stinger_fade",
+    "target_image_count": 5,
+    "image_prompts": [
+      "Ultra-modern luxury commercial and medical mall exterior facade at golden hour, warm architectural lighting, glass storefront, palm trees, photorealistic, vertical 9:16 composition, no text",
+      "Modern bright glass-walled administrative office interior with contemporary furniture, natural sunlight, sleek design, photorealistic, vertical 9:16, no text",
+      "High-end clean modern medical clinic reception and examination suite, warm minimalist luxury interior, soft lighting, photorealistic, vertical 9:16, no text",
+      "Upscale indoor shopping mall atrium with escalators, sunlit skylight roof, luxury retail storefronts, photorealistic, vertical 9:16, no text",
+      "Elegant commercial storefront display in a modern plaza at dusk, warm inviting lights, architectural photography, vertical 9:16, no text"
+    ]
+  },
+  "real_estate_villas": {
+    "label": "فيلات وقصور",
+    "intro_preset": "key_charm",
+    "text_style": "luxury_serif",
+    "audio_track": "cinematic_luxury.mp3",
+    "outro_audio_mode": "stinger_fade",
+    "target_image_count": 5,
+    "image_prompts": [
+      "Modern luxury standalone villa with private swimming pool and landscaped garden at sunset, architectural photography, vertical 9:16, no text",
+      "Double-height luxury villa living room with marble floors and floor-to-ceiling windows, warm ambient lighting, vertical 9:16, no text"
+    ]
+  },
+  "retail_offers": {
+    "label": "عروض وتخفيضات",
+    "intro_preset": "countdown_321",
+    "text_style": "bold_promo",
+    "audio_track": "energetic_promo.mp3",
+    "outro_audio_mode": "stinger_fade",
+    "target_image_count": 4,
+    "image_prompts": [
+      "Luxury commercial product showcase podium with dramatic golden spotlight and dark sleek background, studio photography, vertical 9:16, no text"
+    ]
+  }
+}
