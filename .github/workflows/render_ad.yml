@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       job_id:
-        description: "Unique job id (matches ad_media/<job_id> folder)"
+        description: "Unique job id (matches ad_media/<job_id>)"
         required: true
         default: "the_farm"
         type: string
@@ -14,89 +14,65 @@ on:
         default: "The Farm - ذا فارم"
         type: string
       badge:
-        description: "Short top badge (e.g. محلات تجارية وإداري وعيادات)"
-        required: false
-        default: "محلات تجارية وإداري وعيادات"
-        type: string
-      campaign_type:
-        description: "نوع الإعلان"
-        type: choice
-        options:
-          - real_estate_shops
-          - real_estate_villas
-          - retail_offers
-        default: "real_estate_shops"
-      image_source_mode:
-        description: "طريقة التعامل مع الصور"
-        type: choice
-        options:
-          - uploaded_only
-          - add_custom_shot
-          - auto_fill
-          - generate_all
-        default: "uploaded_only"
-      custom_prompt:
-        description: "برومبت صورة خاصة (اختياري - افصل بـ | لو أكتر من صورة)"
+        description: "Top badge text"
         required: false
         default: ""
         type: string
-      image_provider:
-        description: "محرك توليد الصور (عند الحاجة)"
+      campaign:
+        description: "Campaign type"
+        required: false
+        default: "real_estate_shops"
+        type: string
+      contacts_json:
+        description: 'JSON list of contacts, e.g. [{"type":"whatsapp","value":"+201..."}]'
+        required: false
+        default: '[{"type":"whatsapp","value":"+201000000000"},{"type":"facebook","value":"fb.com/yourpage"},{"type":"tiktok","value":"@yourpage"},{"type":"youtube","value":"@yourchannel"},{"type":"email","value":"info@example.com"}]'
+        type: string
+      voice_profile:
+        description: "Voiceover gender, tone & style profile"
+        required: false
+        default: "male_deep_promo"
         type: choice
         options:
-          - gemini
-          - pollinations
-        default: "gemini"
-      contacts_json:
-        description: "بيانات التواصل لكارت الختام (JSON)"
-        required: true
-        default: '[{"type":"whatsapp","value":"+201125224244"},{"type":"facebook","value":"https://www.facebook.com/share/1AQvctKikx/"}]'
-        type: string
+          - male_deep_promo
+          - male_news_sharp
+          - female_soft_promo
+          - female_news_clear
 
 jobs:
-  build_video:
+  render:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout Repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Python & FFmpeg
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-noto-core fonts-dejavu-core
+
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install Dependencies
+      - name: Install Python packages
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg fonts-noto-core fonts-noto-ui-core
-          pip install requests pillow arabic-reshaper python-bidi
+          python -m pip install --upgrade pip
+          pip install pillow requests arabic-reshaper python-bidi edge-tts
 
-      - name: Prepare & Generate Assets
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: |
-          python -c "
-          from src.image_gen import prepare_campaign_images
-          imgs = prepare_campaign_images(
-              assets_dir='ad_media/${{ github.event.inputs.job_id }}',
-              campaign_type='${{ github.event.inputs.campaign_type }}',
-              source_mode='${{ github.event.inputs.image_source_mode }}',
-              custom_prompt='''${{ github.event.inputs.custom_prompt }}''',
-              provider='${{ github.event.inputs.image_provider }}'
-          )
-          print('Final Scene Images:', imgs)
-          "
-
-      - name: Render Video & 3s Dynamic Outro
+      - name: Run render pipeline
         run: |
           python src/render_pipeline.py \
-            --job_id "${{ github.event.inputs.job_id }}" \
-            --project "${{ github.event.inputs.title }}" \
-            --badge "${{ github.event.inputs.badge }}" \
-            --campaign "${{ github.event.inputs.campaign_type }}" \
-            --contacts '${{ github.event.inputs.contacts_json }}'
+            --job_id "${{ inputs.job_id }}" \
+            --project "${{ inputs.title }}" \
+            --badge "${{ inputs.badge }}" \
+            --campaign "${{ inputs.campaign }}" \
+            --contacts '${{ inputs.contacts_json }}' \
+            --voice_profile "${{ inputs.voice_profile }}"
 
-      - name: Upload Final Video
+      - name: Upload final video
         uses: actions/upload-artifact@v4
         with:
-          name: final-ad-${{ github.event.inputs.job_id }}
+          name: final-ad-${{ inputs.job_id }}
           path: output/final_ad.mp4
