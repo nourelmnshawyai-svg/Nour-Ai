@@ -29,42 +29,82 @@ def format_arabic_run(text: str) -> str:
     try:
         import arabic_reshaper
         from bidi.algorithm import get_display
-        shaped = arabic_reshaper.reshape(text)
-        return get_display(shaped)
+        reshaped = arabic_reshaper.reshape(text)
+        return get_display(reshaped)
     except Exception:
         return text
 
-def draw_mixed_text(draw: ImageDraw.ImageDraw, center_xy: tuple, text: str, size: int, fill: tuple, scale: float = 1.0):
+def _is_arabic_text(text: str) -> bool:
+    return bool(re.search(r'[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]', text))
+
+def _prepare_display_line(line: str) -> str:
+    if not _is_arabic_text(line):
+        return line
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+        shaped = arabic_reshaper.reshape(line)
+        return get_display(shaped, base_dir="R")
+    except Exception:
+        return line
+
+def _wrap_text_lines(draw: ImageDraw.ImageDraw, text: str, font_size: int, scale: float, max_width: int = 900) -> list:
+    ar_font, en_font = get_fonts(max(16, int(font_size * scale)))
+    words = text.split()
+    if not words:
+        return []
+
+    lines = []
+    current = []
+    for w in words:
+        candidate = " ".join(current + [w])
+        fnt = ar_font if _is_arabic_text(candidate) else en_font
+        prepared = _prepare_display_line(candidate)
+        bbox = draw.textbbox((0, 0), prepared, font=fnt)
+        if (bbox[2] - bbox[0]) <= max_width or not current:
+            current.append(w)
+        else:
+            lines.append(" ".join(current))
+            current = [w]
+    if current:
+        lines.append(" ".join(current))
+    return lines
+
+def draw_mixed_text(
+    draw: ImageDraw.ImageDraw,
+    center_xy: tuple,
+    text: str,
+    size: int,
+    fill: tuple,
+    scale: float = 1.0,
+    max_width: int = 900,
+    line_spacing: int = 12,
+):
     eff_size = max(16, int(size * scale))
     ar_font, en_font = get_fonts(eff_size)
-    
-    # تقسيم النص لكتل عربية وإنجليزية بدقة لمنع عكس التشكيل
-    pattern = r'([\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF\s]+|[^\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+)'
-    raw_runs = re.findall(pattern, text)
-    processed_runs = []
-    total_w = 0
-
-    for run in raw_runs:
-        if not run.strip():
-            continue
-        is_ar = bool(re.search(r'[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]', run))
-        if is_ar:
-            display_text = format_arabic_run(run)
-            fnt = ar_font
-        else:
-            display_text = run
-            fnt = en_font
-            
-        bbox = draw.textbbox((0, 0), display_text, font=fnt)
-        w = bbox[2] - bbox[0]
-        processed_runs.append((display_text, fnt, w, is_ar))
-        total_w += w
+    lines = _wrap_text_lines(draw, text, size, scale, max_width=max_width)
+    if not lines:
+        return
 
     cx, cy = center_xy
-    cur_x = cx - total_w // 2
-    for display_text, fnt, w, is_ar in processed_runs:
-        draw.text((cur_x, cy), display_text, fill=fill, font=fnt, anchor="lm")
-        cur_x += w
+    line_heights = []
+    prepared_lines = []
+    for line in lines:
+        is_ar = _is_arabic_text(line)
+        fnt = ar_font if is_ar else en_font
+        disp = _prepare_display_line(line)
+        bbox = draw.textbbox((0, 0), disp, font=fnt)
+        h = max(eff_size, bbox[3] - bbox[1])
+        prepared_lines.append((disp, fnt, h))
+        line_heights.append(h)
+
+    total_h = sum(line_heights) + line_spacing * (len(lines) - 1)
+    cur_y = cy - total_h // 2 + line_heights[0] // 2
+
+    for i, (disp, fnt, h) in enumerate(prepared_lines):
+        draw.text((cx, cur_y), disp, fill=fill, font=fnt, anchor="mm")
+        if i + 1 < len(prepared_lines):
+            cur_y += h // 2 + line_spacing + line_heights[i + 1] // 2
 
 def get_audio_duration(path: Path) -> float:
     if not path.exists():
@@ -364,6 +404,22 @@ def main():
     outro_mp4 = work_dir / "99_outro.mp4"
     build_sequential_outro(args.project, contacts, assets_dir / "logo.png", outro_mp4, work_dir)
     video_clips.append(outro_mp4)
+
+    outro_dur = max(1.6, get_audio_duration(outro_mp4))
+    outro_vo_mp3 = work_dir / "vo_outro.mp3"
+    outro_vo_json = work_dir / "vo_outro.json"
+    synthesize_voiceover(f"تواصل معنا الآن لحجز وحدتك في {args.project}.", args.voice_profile, outro_vo_mp3, outro_vo_json)
+    outro_vo_dur = get_audio_duration(outro_vo_mp3)
+    if outro_vo_dur < outro_dur:
+        padded_outro_vo = work_dir / "vo_outro_pad.mp3"
+        pad_sec = outro_dur - outro_vo_dur
+        subprocess.run([
+            "ffmpeg", "-y", "-i", str(outro_vo_mp3),
+            "-af", f"apad=pad_dur={pad_sec:.3f}",
+            "-t", str(outro_dur), "-c:a", "libmp3lame", "-q:a", "4", str(padded_outro_vo)
+        ], check=True)
+        outro_vo_mp3 = padded_outro_vo
+    voice_clips.append(outro_vo_mp3)
 
     concat_v = work_dir / "concat_v.txt"
     concat_v.write_text("\n".join([f"file '{c.resolve()}'" for c in video_clips]), encoding="utf-8")
