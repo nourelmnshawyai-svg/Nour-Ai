@@ -114,10 +114,38 @@ def synthesize_voiceover(text: str, profile_key: str, out_mp3: Path, out_timings
         events = [{"word": w, "start": i * step, "end": (i + 1) * step} for i, w in enumerate(words)]
         out_timings.write_text(json.dumps(events, ensure_ascii=False), encoding="utf-8")
 
+def generate_fallback_backgrounds(target_dir: Path, count: int = 4) -> list:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    palettes = [
+        ((14, 17, 22), (34, 48, 72)),
+        ((20, 18, 14), (62, 46, 24)),
+        ((14, 24, 22), (26, 62, 54)),
+        ((18, 18, 24), (48, 44, 66)),
+    ]
+    paths = []
+    for i in range(count):
+        top_c, bot_c = palettes[i % len(palettes)]
+        img = Image.new("RGB", (W, H), top_c)
+        draw = ImageDraw.Draw(img)
+        for y in range(H):
+            ratio = y / max(1, H - 1)
+            r = int(top_c[0] + (bot_c[0] - top_c[0]) * ratio)
+            g = int(top_c[1] + (bot_c[1] - top_c[1]) * ratio)
+            b = int(top_c[2] + (bot_c[2] - top_c[2]) * ratio)
+            draw.line([(0, y), (W, y)], fill=(r, g, b))
+        draw.rectangle([56, 56, W - 56, H - 56], outline=(212, 175, 55), width=4)
+        out_p = target_dir / f"fallback_{i + 1:02d}.png"
+        img.save(out_p, quality=92)
+        paths.append(out_p)
+    return paths
+
 def build_kinetic_scene(base_img: Path, phrases: list, timings: list, duration: float, motion_type: str, out_mp4: Path, work_dir: Path):
     frames_dir = work_dir / f"frames_{out_mp4.stem}"
     frames_dir.mkdir(parents=True, exist_ok=True)
     total_frames = max(1, int(math.ceil(duration * FPS)))
+
+    if not base_img.exists():
+        base_img = generate_fallback_backgrounds(work_dir / "fallback_media", count=1)[0]
 
     im = Image.open(base_img).convert("RGB")
     im = im.crop((0, 0, im.width, int(im.height * 0.95)))
@@ -274,7 +302,13 @@ def main():
     parser.add_argument("--music_file", default="assets/music/bg_music.mp3")
     args = parser.parse_args()
 
-    contacts = json.loads(args.contacts)
+    try:
+        contacts = json.loads(args.contacts) if args.contacts else []
+        if not isinstance(contacts, list):
+            contacts = []
+    except Exception:
+        contacts = []
+
     assets_dir = Path(f"ad_media/{args.job_id}")
     work_dir = Path("build_tmp")
     out_dir = Path("output")
@@ -282,10 +316,18 @@ def main():
     out_dir.mkdir(exist_ok=True)
 
     valid_exts = {".jpg", ".jpeg", ".png", ".webp"}
-    raw_imgs = sorted([
-        p for p in assets_dir.iterdir()
-        if p.suffix.lower() in valid_exts and not p.name.startswith("logo")
-    ]) or [Path("assets/placeholder.jpg")]
+    if assets_dir.exists() and assets_dir.is_dir():
+        raw_imgs = sorted([
+            p for p in assets_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in valid_exts and not p.name.startswith("logo")
+        ])
+    else:
+        print(f"[WARN] Media folder '{assets_dir}' not found. Creating fallback backgrounds...")
+        raw_imgs = generate_fallback_backgrounds(assets_dir, count=4)
+
+    if not raw_imgs:
+        print(f"[WARN] No images in '{assets_dir}'. Generating fallback backgrounds...")
+        raw_imgs = generate_fallback_backgrounds(work_dir / "fallback_media", count=4)
 
     scripts = [
         f"نقدم لكم مشروع {args.project}. موقع استثماري مميز. تصميم عصري متكامل.",
