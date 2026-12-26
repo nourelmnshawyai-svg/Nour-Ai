@@ -30,11 +30,12 @@ EN_FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 OFFICIAL_WHATSAPP = "01125224244"
 BRAND_LABEL = "نيوورلد للاستثمار العقاري"
 
+# إعدادات صوت بشرية طبيعية بدون أي تشويه أو تبطيء صناعي
 VOICE_PROFILES = {
-    "male_deep_promo": {"gender": "male", "tone": "deep", "style": "promo", "edge_voice": "ar-EG-ShakirNeural", "rate": "-6%", "pitch": "-12Hz"},
-    "male_news_sharp": {"gender": "male", "tone": "sharp", "style": "news", "edge_voice": "ar-SA-HamedNeural", "rate": "+4%", "pitch": "+2Hz"},
-    "female_soft_promo": {"gender": "female", "tone": "soft", "style": "promo", "edge_voice": "ar-EG-SalmaNeural", "rate": "-2%", "pitch": "+4Hz"},
-    "female_news_clear": {"gender": "female", "tone": "clear", "style": "news", "edge_voice": "ar-AE-FatimaNeural", "rate": "+2%", "pitch": "+0Hz"},
+    "male_deep_promo": {"gender": "male", "tone": "natural", "style": "promo", "edge_voice": "ar-EG-ShakirNeural", "rate": "+2%", "pitch": "+0Hz"},
+    "male_news_sharp": {"gender": "male", "tone": "sharp", "style": "promo", "edge_voice": "ar-EG-ShakirNeural", "rate": "+5%", "pitch": "+2Hz"},
+    "female_soft_promo": {"gender": "female", "tone": "natural", "style": "promo", "edge_voice": "ar-EG-SalmaNeural", "rate": "+2%", "pitch": "+0Hz"},
+    "female_news_clear": {"gender": "female", "tone": "clear", "style": "promo", "edge_voice": "ar-EG-SalmaNeural", "rate": "+5%", "pitch": "+2Hz"},
 }
 
 def get_fonts(size: int):
@@ -55,12 +56,12 @@ def _shape_arabic_segment(seg: str) -> str:
         import arabic_reshaper
         from bidi.algorithm import get_display
         reshaped = arabic_reshaper.reshape(seg)
-        return get_display(reshaped, base_dir="R")
+        return get_display(reshaped)
     except Exception:
         return seg
 
 def _split_script_runs(line: str) -> list:
-    # يقسم السطر إلى مقاطع عربية ومقاطع إنجليزية/أرقام/رموز (%) ليرسم كل مقطع بالخط الذي يدعمه
+    # ترتيب اتجاه السطر للرسم من اليسار لليمين ثم تقسيم المقاطع العربية والإنجليزية/الأرقام
     visual_line = _shape_arabic_segment(line) if _is_arabic_text(line) else line
     runs = []
     cur = ""
@@ -257,6 +258,8 @@ def generate_fallback_backgrounds(target_dir: Path, count: int = 4) -> list:
 
 def prepare_vertical_canvas_with_blurred_bg(base_img: Path) -> Image.Image:
     im = Image.open(base_img).convert("RGB")
+    # قص خفيف لآخر 6% من أسفل الصورة لإزالة أي أرقام تليفون أو علامات مائية قديمة
+    im = im.crop((0, 0, im.width, int(im.height * 0.94)))
     target_ratio = W / H
     src_ratio = im.width / max(1, im.height)
 
@@ -287,9 +290,9 @@ def prepare_vertical_canvas_with_blurred_bg(base_img: Path) -> Image.Image:
     return bg
 
 def pick_caption_color(phrase: str, alpha: int) -> tuple:
-    if any(k in phrase for k in ["واتساب", "011", "تواصل", "احجز", "كلمنا"]):
+    if any(k in phrase for k in ["واتساب", "011", "تواصل", "احجز", "كلمنا", "ابعتلنا"]):
         return (34, 197, 94, alpha)
-    if any(ch.isdigit() for ch in phrase) or any(k in phrase for k in ["مقدم", "تقسيط", "سنوات", "متر", "خصم", "سعر"]):
+    if any(ch.isdigit() for ch in phrase) or any(k in phrase for k in ["مقدم", "تقسيط", "سنين", "سنوات", "متر", "خصم", "سعر", "قسط"]):
         return (250, 204, 21, alpha)
     return (255, 255, 255, alpha)
 
@@ -471,14 +474,15 @@ def main():
     except Exception:
         raw_contacts = []
 
-    # تصفية أي روابط وهمية (yourpage / 201000000000) وتثبيت رقم الواتساب الرسمي
+    # تصفية أي بيانات وهمية وتثبيت رقم الواتساب الرسمي واسم الشركة فقط
+    placeholder_tokens = ["yourpage", "yourchannel", "example.com", "1000000000"]
     cleaned_contacts = [{"type": "whatsapp", "value": official_phone}]
     for c in raw_contacts:
         if not isinstance(c, dict):
             continue
         ctype = str(c.get("type", "")).lower().strip()
         val = str(c.get("value", "")).strip()
-        if not val or "yourpage" in val.lower() or "1000000000" in val or ctype == "whatsapp":
+        if not val or ctype == "whatsapp" or any(tok in val.lower() for tok in placeholder_tokens):
             continue
         cleaned_contacts.append({"type": ctype or "web", "value": sanitize_phone(val, official_phone)})
 
@@ -510,8 +514,9 @@ def main():
         except Exception:
             custom_vo_text = ""
 
-    desc_line = args.description.strip() or "واجهات زجاجية عصرية. مساحات تجارية وعيادات طبية ومكاتب إدارية بأفضل موقع استثماري."
-    price_line = args.price_line.strip() or "مقدم 10% وتقسيط يصل إلى 8 سنوات بدون فوائد."
+    # سكريبت بالعامية المصرية الطبيعية بأسلوب سيلز عقارات محترف
+    desc_line = args.description.strip() or "واجهات مودرن، ومساحات تجارية، وعيادات طبية، ومكاتب إدارية في أميز موقع استثماري."
+    price_line = args.price_line.strip() or "بمقدم 10% بس، وقسط الباقي براحتك لحد 8 سنين من غير فوايد."
 
     if custom_vo_text:
         clean_full = sanitize_phone(custom_vo_text, official_phone)
@@ -521,10 +526,10 @@ def main():
         scripts = [". ".join(parts[i:i + chunk_size]) + "." for i in range(0, len(parts), chunk_size)]
     else:
         scripts = [
-            f"فرصتك الاستثمارية الأقوى الآن في مشروع {args.project}. موقع استراتيجي وتصميم معماري عالمي.",
+            f"لو بتدور على استثمار مضمون بعائد حقيقي! يبقى لازم تشوف مشروع {args.project}. موقع حيوي وتصميم عالمي يشد أي عميل.",
             f"{desc_line}",
-            f"أنظمة سداد مرنة تناسب خطتك. {price_line}",
-            f"احجز وحدتك الآن مع {BRAND_LABEL}. تواصل معنا عبر واتساب على رقم {official_phone}."
+            f"والأحلى إن أنظمة السداد معمولة عشان تناسبك. {price_line}",
+            f"ما تضيعش الفرصة، والحق احجز وحدتك دلوقتي مع {BRAND_LABEL}. كلمنا أو ابعتلنا واتساب على {official_phone}."
         ]
 
     scripts = [sanitize_phone(s, official_phone) for s in scripts]
@@ -569,7 +574,7 @@ def main():
         outro_vo_mp3 = work_dir / "vo_outro.mp3"
         outro_vo_json = work_dir / "vo_outro.json"
         synthesize_voiceover(
-            f"تواصل معنا الآن عبر واتساب على رقم {official_phone} لحجز وحدتك في {args.project}.",
+            f"مستني إيه؟ ابعتلنا دلوقتي على واتساب على رقم {official_phone}، واحجز وحدتك في {args.project} مع {BRAND_LABEL}.",
             args.voice_profile,
             outro_vo_mp3,
             outro_vo_json,
