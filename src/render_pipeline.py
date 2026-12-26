@@ -2,16 +2,20 @@ import os
 import re
 import json
 import math
+import base64
 import argparse
 import subprocess
 from pathlib import Path
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 W, H = 1080, 1920
 FPS = 30
 
 AR_FONT_PATH = "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf"
 EN_FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+OFFICIAL_WHATSAPP = "01125224244"
+BRAND_LABEL = "نيوورلد للاستثمار العقاري"
 
 VOICE_PROFILES = {
     "male_deep_promo": {"gender": "male", "tone": "deep", "style": "promo", "edge_voice": "ar-EG-ShakirNeural", "rate": "-6%", "pitch": "-12Hz"},
@@ -24,15 +28,6 @@ def get_fonts(size: int):
     ar_font = ImageFont.truetype(AR_FONT_PATH, size) if os.path.exists(AR_FONT_PATH) else ImageFont.load_default()
     en_font = ImageFont.truetype(EN_FONT_PATH, size) if os.path.exists(EN_FONT_PATH) else ImageFont.load_default()
     return ar_font, en_font
-
-def format_arabic_run(text: str) -> str:
-    try:
-        import arabic_reshaper
-        from bidi.algorithm import get_display
-        reshaped = arabic_reshaper.reshape(text)
-        return get_display(reshaped)
-    except Exception:
-        return text
 
 def _is_arabic_text(text: str) -> bool:
     return bool(re.search(r'[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]', text))
@@ -48,7 +43,15 @@ def _prepare_display_line(line: str) -> str:
     except Exception:
         return line
 
-def _wrap_text_lines(draw: ImageDraw.ImageDraw, text: str, font_size: int, scale: float, max_width: int = 900) -> list:
+def sanitize_phone(text: str, phone: str = OFFICIAL_WHATSAPP) -> str:
+    if not text:
+        return text
+    cleaned = text
+    for bad in ["01125222444", "+201125222444", "01125224244"]:
+        cleaned = cleaned.replace(bad, phone)
+    return cleaned
+
+def _wrap_text_lines(draw: ImageDraw.ImageDraw, text: str, font_size: int, scale: float, max_width: int = 920) -> list:
     ar_font, en_font = get_fonts(max(16, int(font_size * scale)))
     words = text.split()
     if not words:
@@ -77,8 +80,10 @@ def draw_mixed_text(
     size: int,
     fill: tuple,
     scale: float = 1.0,
-    max_width: int = 900,
-    line_spacing: int = 12,
+    max_width: int = 920,
+    line_spacing: int = 14,
+    stroke_fill: tuple = (0, 0, 0, 235),
+    stroke_width: int = 3,
 ):
     eff_size = max(16, int(size * scale))
     ar_font, en_font = get_fonts(eff_size)
@@ -102,7 +107,15 @@ def draw_mixed_text(
     cur_y = cy - total_h // 2 + line_heights[0] // 2
 
     for i, (disp, fnt, h) in enumerate(prepared_lines):
-        draw.text((cx, cur_y), disp, fill=fill, font=fnt, anchor="mm")
+        draw.text(
+            (cx, cur_y),
+            disp,
+            fill=fill,
+            font=fnt,
+            anchor="mm",
+            stroke_width=stroke_width,
+            stroke_fill=stroke_fill,
+        )
         if i + 1 < len(prepared_lines):
             cur_y += h // 2 + line_spacing + line_heights[i + 1] // 2
 
@@ -188,7 +201,47 @@ def generate_fallback_backgrounds(target_dir: Path, count: int = 4) -> list:
         paths.append(out_p)
     return paths
 
-def build_kinetic_scene(base_img: Path, phrases: list, timings: list, duration: float, motion_type: str, out_mp4: Path, work_dir: Path):
+def prepare_vertical_canvas_with_blurred_bg(base_img: Path) -> Image.Image:
+    im = Image.open(base_img).convert("RGB")
+    target_ratio = W / H
+    src_ratio = im.width / max(1, im.height)
+
+    # لو الصورة قريبة من الرأسي 9:16 نملأ الشاشة مباشرة
+    if abs(src_ratio - target_ratio) < 0.18:
+        if src_ratio > target_ratio:
+            new_w = int(im.height * target_ratio)
+            left = (im.width - new_w) // 2
+            im = im.crop((left, 0, left + new_w, im.height))
+        else:
+            new_h = int(im.width / target_ratio)
+            top = (im.height - new_h) // 2
+            im = im.crop((0, top, im.width, top + new_h))
+        return im.resize((W, H), Image.Resampling.LANCZOS)
+
+    # لو الصورة أفقية أو مربعة: خلفية مموهة Blurred Background بدل الحواف السوداء
+    bg = im.resize((W, H), Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(radius=28))
+    dark_tint = Image.new("RGBA", (W, H), (10, 14, 20, 95))
+    bg = Image.alpha_composite(bg.convert("RGBA"), dark_tint).convert("RGB")
+
+    fg_w = W
+    fg_h = int(W / max(0.1, src_ratio))
+    if fg_h > int(H * 0.72):
+        fg_h = int(H * 0.72)
+        fg_w = int(fg_h * src_ratio)
+    fg = im.resize((fg_w, fg_h), Image.Resampling.LANCZOS)
+    px = (W - fg_w) // 2
+    py = (H - fg_h) // 2 - 40
+    bg.paste(fg, (px, max(180, py)))
+    return bg
+
+def pick_caption_color(phrase: str, alpha: int) -> tuple:
+    if any(k in phrase for k in ["واتساب", "011", "تواصل", "احجز", "كلمنا"]):
+        return (34, 197, 94, alpha)   # أخضر واتساب
+    if any(ch.isdigit() for ch in phrase) or any(k in phrase for k in ["مقدم", "تقسيط", "سنوات", "متر", "خصم", "سعر"]):
+        return (250, 204, 21, alpha)  # أصفر ذهبي للأرقام والعروض
+    return (255, 255, 255, alpha)     # أبيض أساسي
+
+def build_kinetic_scene(base_img: Path, phrases: list, timings: list, duration: float, motion_type: str, out_mp4: Path, work_dir: Path, badge_text: str = ""):
     frames_dir = work_dir / f"frames_{out_mp4.stem}"
     frames_dir.mkdir(parents=True, exist_ok=True)
     total_frames = max(1, int(math.ceil(duration * FPS)))
@@ -196,26 +249,16 @@ def build_kinetic_scene(base_img: Path, phrases: list, timings: list, duration: 
     if not base_img.exists():
         base_img = generate_fallback_backgrounds(work_dir / "fallback_media", count=1)[0]
 
-    im = Image.open(base_img).convert("RGB")
-    im = im.crop((0, 0, im.width, int(im.height * 0.95)))
-    target_ratio = W / H
-    src_ratio = im.width / im.height
-    if src_ratio > target_ratio:
-        new_w = int(im.height * target_ratio)
-        left = (im.width - new_w) // 2
-        im = im.crop((left, 0, left + new_w, im.height))
-    else:
-        new_h = int(im.width / target_ratio)
-        top = (im.height - new_h) // 2
-        im = im.crop((0, top, im.width, top + new_h))
-    im = im.resize((W, H), Image.Resampling.LANCZOS)
+    im = prepare_vertical_canvas_with_blurred_bg(base_img)
 
     n_phrases = max(1, len(phrases))
     seg_dur = duration / n_phrases
 
     for f_idx in range(total_frames):
         t = f_idx / FPS
-        zoom = 1.0 + 0.10 * (t / max(0.1, duration))
+        progress = t / max(0.1, duration)
+        # حركة Ken Burns Zoom هادئة ومستمرة (1.0 -> 1.15) مثل ستايل The Forum
+        zoom = 1.0 + 0.15 * progress
         zw, zh = int(W * zoom), int(H * zoom)
         bg = im.resize((zw, zh), Image.Resampling.LANCZOS)
         gx = (zw - W) // 2
@@ -227,32 +270,36 @@ def build_kinetic_scene(base_img: Path, phrases: list, timings: list, duration: 
         phrase = phrases[p_idx]
 
         alpha = 1.0
-        if local_t < 0.22:
-            alpha = local_t / 0.22
-        elif local_t > seg_dur - 0.22:
-            alpha = max(0.0, (seg_dur - local_t) / 0.22)
+        if local_t < 0.20:
+            alpha = local_t / 0.20
+        elif local_t > seg_dur - 0.20:
+            alpha = max(0.0, (seg_dur - local_t) / 0.20)
 
+        # Pop-Zoom In للكتابة مع دخول الجملة
+        pop_progress = min(1.0, local_t / 0.28)
+        pop_scale = 0.86 + 0.18 * math.sin(pop_progress * (math.pi * 0.65))
         offset_x = 0
-        scale = 1.0
-        if motion_type == "zoom_pulse":
-            scale = 0.92 + 0.14 * math.sin(min(1.0, local_t / max(0.1, seg_dur)) * math.pi)
-        elif motion_type == "slide_left":
-            offset_x = int((1.0 - min(1.0, local_t / 0.45)) * 260)
+        if motion_type == "slide_left":
+            offset_x = int((1.0 - min(1.0, local_t / 0.40)) * 220)
         elif motion_type == "slide_right":
-            offset_x = int(-(1.0 - min(1.0, local_t / 0.45)) * 260)
-        else:
-            scale = 0.95 + 0.08 * min(1.0, local_t / 0.5)
+            offset_x = int(-(1.0 - min(1.0, local_t / 0.40)) * 220)
 
         overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         odraw = ImageDraw.Draw(overlay)
-        box_a = int(215 * alpha)
+
+        if badge_text:
+            odraw.rounded_rectangle([140, 88, W - 140, 158], radius=32, fill=(14, 17, 22, 200), outline=(250, 204, 21, 220), width=3)
+            draw_mixed_text(odraw, (W // 2, 123), badge_text, size=32, fill=(250, 204, 21, 255), stroke_width=2)
+
+        box_a = int(195 * alpha)
         odraw.rounded_rectangle(
-            [70 + offset_x, H - 320, W - 70 + offset_x, H - 150],
-            radius=28, fill=(14, 17, 22, box_a), outline=(212, 175, 55, int(255 * alpha)), width=4
+            [68 + offset_x, H - 360, W - 68 + offset_x, H - 170],
+            radius=28, fill=(12, 15, 20, box_a), outline=(250, 204, 21, int(230 * alpha)), width=3
         )
+        caption_fill = pick_caption_color(phrase, int(255 * alpha))
         draw_mixed_text(
-            odraw, (W // 2 + offset_x, H - 235), phrase, size=44,
-            fill=(255, 255, 255, int(255 * alpha)), scale=scale
+            odraw, (W // 2 + offset_x, H - 265), phrase, size=48,
+            fill=caption_fill, scale=pop_scale, stroke_width=3
         )
 
         active_word = ""
@@ -261,7 +308,7 @@ def build_kinetic_scene(base_img: Path, phrases: list, timings: list, duration: 
                 active_word = ev.get("word", "")
                 break
         if active_word:
-            draw_mixed_text(odraw, (W // 2, 210), active_word, size=56, fill=(212, 175, 55, 235))
+            draw_mixed_text(odraw, (W // 2, 235), active_word, size=58, fill=(250, 204, 21, 245), scale=1.05, stroke_width=4)
 
         frame = Image.alpha_composite(frame, overlay).convert("RGB")
         frame.save(frames_dir / f"f_{f_idx:05d}.jpg", quality=90)
@@ -286,50 +333,53 @@ def draw_social_icon(draw: ImageDraw.ImageDraw, ctype: str, cx: int, cy: int, r:
     labels = {"whatsapp": "WA", "facebook": "f", "tiktok": "TT", "youtube": "YT", "email": "@", "web": "WWW"}
     draw_mixed_text(draw, (cx, cy), labels.get(ctype.lower(), "LINK"), size=34, fill=(255, 255, 255))
 
-def build_sequential_outro(project_name: str, contacts: list, logo_path: Path, out_mp4: Path, work_dir: Path):
+def build_sequential_outro(project_name: str, contacts: list, logo_path: Path, out_mp4: Path, work_dir: Path, duration: float = 6.0):
     if not contacts:
-        contacts = [{"type": "web", "value": "contact"}]
-    per_item = 1.6
-    total_dur = len(contacts) * per_item
+        contacts = [
+            {"type": "whatsapp", "value": OFFICIAL_WHATSAPP},
+            {"type": "facebook", "value": BRAND_LABEL},
+        ]
+    total_dur = max(5.5, duration)
     total_frames = int(total_dur * FPS)
     frames_dir = work_dir / "outro_frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
 
     for f_idx in range(total_frames):
         t = f_idx / FPS
-        idx = min(len(contacts) - 1, int(t / per_item))
-        local_t = t - idx * per_item
-        item = contacts[idx]
-        ctype = item.get("type", "web")
-        val = item.get("value", "")
-
-        alpha = 1.0
-        if local_t < 0.25:
-            alpha = local_t / 0.25
-        elif local_t > per_item - 0.25:
-            alpha = max(0.0, (per_item - local_t) / 0.25)
-
-        img = Image.new("RGBA", (W, H), (14, 17, 22, 255))
+        img = Image.new("RGBA", (W, H), (11, 15, 22, 255))
         draw = ImageDraw.Draw(img)
-        draw.rectangle([40, 40, W - 40, H - 40], outline=(212, 175, 55, 255), width=5)
+        draw.rectangle([40, 40, W - 40, H - 40], outline=(250, 204, 21, 255), width=5)
 
         if logo_path.exists():
-            logo = Image.open(logo_path).convert("RGBA").resize((240, 240))
-            mask = Image.new("L", (240, 240), 0)
-            ImageDraw.Draw(mask).ellipse([0, 0, 240, 240], fill=255)
-            img.paste(logo, (W // 2 - 120, 260), mask)
+            logo = Image.open(logo_path).convert("RGBA").resize((230, 230))
+            mask = Image.new("L", (230, 230), 0)
+            ImageDraw.Draw(mask).ellipse([0, 0, 230, 230], fill=255)
+            img.paste(logo, (W // 2 - 115, 210), mask)
 
-        draw_mixed_text(draw, (W // 2, 580), project_name, size=62, fill=(255, 255, 255, 255))
-        draw_mixed_text(draw, (W // 2, 680), "تواصل معنا الآن", size=44, fill=(212, 175, 55, 255))
+        draw_mixed_text(draw, (W // 2, 510), project_name, size=62, fill=(255, 255, 255, 255))
+        draw_mixed_text(draw, (W // 2, 600), BRAND_LABEL, size=44, fill=(250, 204, 21, 255))
+        draw_mixed_text(draw, (W // 2, 680), "تواصل معنا الآن عبر واتساب", size=38, fill=(34, 197, 94, 255))
 
         card = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         cdraw = ImageDraw.Draw(card)
-        slide_y = int((1.0 - min(1.0, local_t / 0.35)) * 120)
-        cy = 1040 + slide_y
-        cdraw.rounded_rectangle([90, cy - 110, W - 90, cy + 110], radius=36, fill=(26, 32, 42, int(240 * alpha)), outline=(212, 175, 55, int(255 * alpha)), width=4)
-        draw_social_icon(cdraw, ctype, 200, cy, r=58)
-        draw_mixed_text(cdraw, (W // 2 + 70, cy - 28), ctype.upper(), size=34, fill=(212, 175, 55, int(255 * alpha)))
-        draw_mixed_text(cdraw, (W // 2 + 70, cy + 32), val, size=38, fill=(255, 255, 255, int(255 * alpha)))
+
+        for idx, item in enumerate(contacts[:3]):
+            delay = idx * 0.35
+            local_t = max(0.0, t - delay)
+            alpha = min(1.0, local_t / 0.35)
+            slide_y = int((1.0 - alpha) * 90)
+            cy = 880 + idx * 245 + slide_y
+            ctype = item.get("type", "whatsapp")
+            val = sanitize_phone(str(item.get("value", OFFICIAL_WHATSAPP)))
+            border_col = (34, 197, 94, int(255 * alpha)) if ctype == "whatsapp" else (250, 204, 21, int(255 * alpha))
+
+            cdraw.rounded_rectangle(
+                [90, cy - 95, W - 90, cy + 95],
+                radius=34, fill=(22, 28, 38, int(245 * alpha)), outline=border_col, width=4
+            )
+            draw_social_icon(cdraw, ctype, 195, cy, r=52)
+            draw_mixed_text(cdraw, (W // 2 + 65, cy - 26), ctype.upper(), size=30, fill=(250, 204, 21, int(255 * alpha)))
+            draw_mixed_text(cdraw, (W // 2 + 65, cy + 28), val, size=40, fill=(255, 255, 255, int(255 * alpha)))
 
         img = Image.alpha_composite(img, card).convert("RGB")
         img.save(frames_dir / f"o_{f_idx:05d}.jpg", quality=90)
@@ -342,14 +392,33 @@ def build_sequential_outro(project_name: str, contacts: list, logo_path: Path, o
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--job_id", default="the_farm")
-    parser.add_argument("--project", required=True)
+    parser.add_argument("--job_id", "--job-id", dest="job_id", default="the_farm")
+    parser.add_argument("--project", "--title", dest="project", default="The Farm - ذا فارم")
     parser.add_argument("--badge", default="")
     parser.add_argument("--campaign", default="real_estate_shops")
     parser.add_argument("--contacts", default="[]")
-    parser.add_argument("--voice_profile", default="male_deep_promo", choices=list(VOICE_PROFILES.keys()))
-    parser.add_argument("--music_file", default="assets/music/bg_music.mp3")
-    args = parser.parse_args()
+    parser.add_argument("--voice_profile", "--voice-profile", dest="voice_profile", default="male_deep_promo")
+    parser.add_argument("--music_file", "--music-file", dest="music_file", default="assets/music/bg_music.mp3")
+
+    # المدخلات الإضافية القادمة من render_ad.yml و n8n
+    parser.add_argument("--price_line", "--price-plan", dest="price_line", default="")
+    parser.add_argument("--whatsapp", default=OFFICIAL_WHATSAPP)
+    parser.add_argument("--description", "--features", dest="description", default="")
+    parser.add_argument("--min_duration_sec", "--min-duration", dest="min_duration_sec", type=float, default=60.0)
+    parser.add_argument("--scenes_count", type=int, default=4)
+    parser.add_argument("--intro_style", default="auto")
+    parser.add_argument("--motion_preset", "--motion-preset", dest="motion_preset", default="forum_reels_zoom_v1")
+    parser.add_argument("--caption_style", "--caption-style", dest="caption_style", default="pop_zoom_highlight")
+    parser.add_argument("--outro_card", "--outro-card", dest="outro_card", default="true")
+    parser.add_argument("--voiceover_b64", default="")
+    parser.add_argument("--uploaded_files", default="")
+
+    args, _ = parser.parse_known_args()
+
+    if args.voice_profile not in VOICE_PROFILES:
+        args.voice_profile = "male_deep_promo"
+
+    official_phone = sanitize_phone(args.whatsapp.strip() or OFFICIAL_WHATSAPP, OFFICIAL_WHATSAPP)
 
     try:
         contacts = json.loads(args.contacts) if args.contacts else []
@@ -357,6 +426,12 @@ def main():
             contacts = []
     except Exception:
         contacts = []
+
+    has_wa = any(str(c.get("type", "")).lower() == "whatsapp" for c in contacts if isinstance(c, dict))
+    if not has_wa:
+        contacts.insert(0, {"type": "whatsapp", "value": official_phone})
+    if len(contacts) == 1:
+        contacts.append({"type": "facebook", "value": BRAND_LABEL})
 
     assets_dir = Path(f"ad_media/{args.job_id}")
     work_dir = Path("build_tmp")
@@ -376,13 +451,38 @@ def main():
     if not raw_imgs:
         raw_imgs = generate_fallback_backgrounds(work_dir / "fallback_media", count=4)
 
-    scripts = [
-        f"نقدم لكم مشروع {args.project}. موقع استثماري مميز. تصميم عصري متكامل.",
-        "واجهات زجاجية عصرية. مساحات تجارية تناسب كبرى العلامات.",
-        "عيادات طبية ومراكز مجهزة. مكاتب إدارية بإطلالات مميزة.",
-        "تواصل معنا الآن عبر منصاتنا لحجز وحدتك."
-    ]
-    motions = ["zoom_pulse", "slide_left", "slide_right", "zoom_in"]
+    custom_vo_text = ""
+    if args.voiceover_b64:
+        try:
+            custom_vo_text = base64.b64decode(args.voiceover_b64).decode("utf-8").strip()
+        except Exception:
+            custom_vo_text = ""
+
+    desc_line = args.description.strip() or "واجهات زجاجية عصرية. مساحات تجارية وعيادات طبية ومكاتب إدارية بأفضل موقع استثماري."
+    price_line = args.price_line.strip() or "مقدم 10% وتقسيط يصل إلى 8 سنوات بدون فوائد."
+
+    if custom_vo_text:
+        clean_full = sanitize_phone(custom_vo_text, official_phone)
+        parts = [s.strip() for s in re.split(r'[.!؟\n]+', clean_full) if s.strip()]
+        n_scenes = max(3, min(6, args.scenes_count or 4))
+        chunk_size = max(1, math.ceil(len(parts) / n_scenes))
+        scripts = [". ".join(parts[i:i + chunk_size]) + "." for i in range(0, len(parts), chunk_size)]
+    else:
+        scripts = [
+            f"فرصتك الاستثمارية الأقوى الآن في مشروع {args.project}. موقع استراتيجي وتصميم معماري عالمي.",
+            f"{desc_line}",
+            f"أنظمة سداد مرنة تناسب خطتك. {price_line}",
+            f"احجز وحدتك الآن مع {BRAND_LABEL}. تواصل معنا عبر واتساب على رقم {official_phone}."
+        ]
+
+    scripts = [sanitize_phone(s, official_phone) for s in scripts]
+    motions = ["zoom_in", "slide_left", "slide_right", "zoom_in"]
+
+    outro_enabled = str(args.outro_card).lower() != "false"
+    outro_dur = 6.0 if outro_enabled else 0.0
+    min_total_dur = max(60.0, float(args.min_duration_sec or 60.0))
+    target_scenes_total = max(30.0, min_total_dur - outro_dur)
+    min_per_scene = target_scenes_total / max(1, len(scripts))
 
     video_clips = []
     voice_clips = []
@@ -392,34 +492,51 @@ def main():
         vo_mp3 = work_dir / f"vo_{i:02d}.mp3"
         vo_json = work_dir / f"vo_{i:02d}.json"
         synthesize_voiceover(text, args.voice_profile, vo_mp3, vo_json)
-        dur = max(3.0, get_audio_duration(vo_mp3) + 0.4)
+        raw_vo_dur = get_audio_duration(vo_mp3)
+        dur = max(min_per_scene, raw_vo_dur + 0.6)
+
+        if raw_vo_dur < dur:
+            padded_vo = work_dir / f"vo_{i:02d}_pad.mp3"
+            pad_sec = dur - raw_vo_dur
+            subprocess.run([
+                "ffmpeg", "-y", "-i", str(vo_mp3),
+                "-af", f"apad=pad_dur={pad_sec:.3f}",
+                "-t", str(dur), "-c:a", "libmp3lame", "-q:a", "4", str(padded_vo)
+            ], check=True)
+            vo_mp3 = padded_vo
+
         timings = json.loads(vo_json.read_text(encoding="utf-8"))
-        phrases = [s.strip() for s in re.split(r'[.،]+', text) if s.strip()]
+        phrases = [s.strip() for s in re.split(r'[.،!؟]+', text) if s.strip()]
 
         clip_mp4 = work_dir / f"scene_{i:02d}.mp4"
-        build_kinetic_scene(img_p, phrases, timings, dur, motions[i % len(motions)], clip_mp4, work_dir)
+        build_kinetic_scene(img_p, phrases, timings, dur, motions[i % len(motions)], clip_mp4, work_dir, badge_text=args.badge)
         video_clips.append(clip_mp4)
         voice_clips.append(vo_mp3)
 
-    outro_mp4 = work_dir / "99_outro.mp4"
-    build_sequential_outro(args.project, contacts, assets_dir / "logo.png", outro_mp4, work_dir)
-    video_clips.append(outro_mp4)
+    if outro_enabled:
+        outro_mp4 = work_dir / "99_outro.mp4"
+        build_sequential_outro(args.project, contacts, assets_dir / "logo.png", outro_mp4, work_dir, duration=outro_dur)
+        video_clips.append(outro_mp4)
 
-    outro_dur = max(1.6, get_audio_duration(outro_mp4))
-    outro_vo_mp3 = work_dir / "vo_outro.mp3"
-    outro_vo_json = work_dir / "vo_outro.json"
-    synthesize_voiceover(f"تواصل معنا الآن لحجز وحدتك في {args.project}.", args.voice_profile, outro_vo_mp3, outro_vo_json)
-    outro_vo_dur = get_audio_duration(outro_vo_mp3)
-    if outro_vo_dur < outro_dur:
-        padded_outro_vo = work_dir / "vo_outro_pad.mp3"
-        pad_sec = outro_dur - outro_vo_dur
-        subprocess.run([
-            "ffmpeg", "-y", "-i", str(outro_vo_mp3),
-            "-af", f"apad=pad_dur={pad_sec:.3f}",
-            "-t", str(outro_dur), "-c:a", "libmp3lame", "-q:a", "4", str(padded_outro_vo)
-        ], check=True)
-        outro_vo_mp3 = padded_outro_vo
-    voice_clips.append(outro_vo_mp3)
+        outro_vo_mp3 = work_dir / "vo_outro.mp3"
+        outro_vo_json = work_dir / "vo_outro.json"
+        synthesize_voiceover(
+            f"تواصل معنا الآن عبر واتساب على رقم {official_phone} لحجز وحدتك في {args.project} مع {BRAND_LABEL}.",
+            args.voice_profile,
+            outro_vo_mp3,
+            outro_vo_json,
+        )
+        outro_vo_dur = get_audio_duration(outro_vo_mp3)
+        if outro_vo_dur < outro_dur:
+            padded_outro_vo = work_dir / "vo_outro_pad.mp3"
+            pad_sec = outro_dur - outro_vo_dur
+            subprocess.run([
+                "ffmpeg", "-y", "-i", str(outro_vo_mp3),
+                "-af", f"apad=pad_dur={pad_sec:.3f}",
+                "-t", str(outro_dur), "-c:a", "libmp3lame", "-q:a", "4", str(padded_outro_vo)
+            ], check=True)
+            outro_vo_mp3 = padded_outro_vo
+        voice_clips.append(outro_vo_mp3)
 
     concat_v = work_dir / "concat_v.txt"
     concat_v.write_text("\n".join([f"file '{c.resolve()}'" for c in video_clips]), encoding="utf-8")
@@ -450,7 +567,7 @@ def main():
             "-c:v", "copy", "-c:a", "aac", "-shortest", str(final_video)
         ], check=True)
 
-    print(f"Done! Saved to {final_video}")
+    print(f"Done! Saved to {final_video} (Duration: {get_audio_duration(final_video):.2f}s)")
 
 if __name__ == "__main__":
     main()
