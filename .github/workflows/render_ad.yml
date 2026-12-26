@@ -23,6 +23,66 @@ on:
         required: false
         default: "real_estate_shops"
         type: string
+      price_line:
+        description: "Price and payment plan line"
+        required: false
+        default: ""
+        type: string
+      whatsapp:
+        description: "WhatsApp or contact phone"
+        required: false
+        default: ""
+        type: string
+      description:
+        description: "Ad description for publishing"
+        required: false
+        default: ""
+        type: string
+      voiceover_b64:
+        description: "Base64 UTF-8 Egyptian voiceover script"
+        required: false
+        default: ""
+        type: string
+      min_duration_sec:
+        description: "Minimum total video duration in seconds"
+        required: false
+        default: "60"
+        type: string
+      scenes_count:
+        description: "Number of narrative acts"
+        required: false
+        default: "3"
+        type: string
+      intro_style:
+        description: "Intro template (auto / key_intro / pin_location / phone_3d)"
+        required: false
+        default: "auto"
+        type: string
+      motion_preset:
+        description: "Motion preset name"
+        required: false
+        default: "pin_zoom_grid_key"
+        type: string
+      fallback_media_count:
+        description: "Number of fallback images to generate if media is short"
+        required: false
+        default: "0"
+        type: string
+      fallback_prompts_b64:
+        description: "Base64 JSON array of fallback image prompts"
+        required: false
+        default: "W10="
+        type: string
+      uploaded_files:
+        description: "Comma-separated uploaded media filenames"
+        required: false
+        default: ""
+        type: string
+      callback_webhook_url:
+        description: "Optional n8n webhook URL to POST final MP4"
+        required: false
+        default: ""
+        type: string
       contacts_json:
         description: 'JSON list of contacts, e.g. [{"type":"whatsapp","value":"+201..."}]'
         required: false
@@ -61,7 +121,69 @@ jobs:
           python -m pip install --upgrade pip
           pip install pillow requests arabic-reshaper python-bidi edge-tts
 
+      - name: Generate fallback images (Gemini API)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          JOB_ID: ${{ inputs.job_id }}
+          FALLBACK_COUNT: ${{ inputs.fallback_media_count }}
+          FALLBACK_PROMPTS_B64: ${{ inputs.fallback_prompts_b64 }}
+          UPLOADED_FILES: ${{ inputs.uploaded_files }}
+        run: |
+          python - <<'EOF'
+          import base64, json, os, requests
+
+          count = int(os.environ.get("FALLBACK_COUNT") or "0")
+          api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+          job_id = os.environ.get("JOB_ID") or "the_farm"
+          out_dir = os.path.join("ad_media", job_id)
+          os.makedirs(out_dir, exist_ok=True)
+
+          if count <= 0 or not api_key:
+              print(f"Skip fallback generation (count={count}, has_key={bool(api_key)})")
+              raise SystemExit(0)
+
+          raw_b64 = (os.environ.get("FALLBACK_PROMPTS_B64") or "W10=").strip()
+          try:
+              prompts = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
+          except Exception:
+              prompts = []
+
+          existing = [f for f in os.listdir(out_dir) if os.path.isfile(os.path.join(out_dir, f))]
+          start_idx = len(existing) + 1
+
+          for i in range(count):
+              prompt = prompts[i] if i < len(prompts) and prompts[i] else (
+                  f"Architectural real estate photography for The Farm by Deal Company, "
+                  f"commercial, medical, and administrative units, warm golden hour lighting, vertical 9:16"
+              )
+              url = f"https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict?key={api_key}"
+              payload = {
+                  "instances": [{"prompt": prompt}],
+                  "parameters": {"sampleCount": 1, "aspectRatio": "9:16"}
+              }
+              try:
+                  r = requests.post(url, json=payload, timeout=90)
+                  r.raise_for_status()
+                  preds = r.json().get("predictions") or []
+                  b64_img = preds[0].get("bytesBase64Encoded") if preds else None
+                  if b64_img:
+                      fname = f"{start_idx + i:02d}_ai.png"
+                      with open(os.path.join(out_dir, fname), "wb") as f:
+                          f.write(base64.b64decode(b64_img))
+                      print(f"Generated {fname}")
+              except Exception as e:
+                  print(f"Fallback image {i+1} failed: {e}")
+          EOF
+
       - name: Run render pipeline
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MIN_DURATION_SEC: ${{ inputs.min_duration_sec }}
+          SCENES_COUNT: ${{ inputs.scenes_count }}
+          INTRO_STYLE: ${{ inputs.intro_style }}
+          MOTION_PRESET: ${{ inputs.motion_preset }}
+          VOICEOVER_B64: ${{ inputs.voiceover_b64 }}
+          UPLOADED_FILES: ${{ inputs.uploaded_files }}
         run: |
           python src/render_pipeline.py \
             --job_id "${{ inputs.job_id }}" \
@@ -69,10 +191,33 @@ jobs:
             --badge "${{ inputs.badge }}" \
             --campaign "${{ inputs.campaign }}" \
             --contacts '${{ inputs.contacts_json }}' \
-            --voice_profile "${{ inputs.voice_profile }}"
+            --voice_profile "${{ inputs.voice_profile }}" \
+            --price_line "${{ inputs.price_line }}" \
+            --whatsapp "${{ inputs.whatsapp }}" \
+            --description "${{ inputs.description }}" \
+            --min_duration_sec "${{ inputs.min_duration_sec }}" \
+            --scenes_count "${{ inputs.scenes_count }}" \
+            --intro_style "${{ inputs.intro_style }}" \
+            --motion_preset "${{ inputs.motion_preset }}" \
+            --voiceover_b64 "${{ inputs.voiceover_b64 }}" \
+            --uploaded_files "${{ inputs.uploaded_files }}"
 
       - name: Upload final video
         uses: actions/upload-artifact@v4
         with:
           name: final-ad-${{ inputs.job_id }}
           path: output/final_ad.mp4
+
+      - name: Callback MP4 to n8n Webhook
+        if: ${{ inputs.callback_webhook_url != '' && hashFiles('output/final_ad.mp4') != '' }}
+        env:
+          CALLBACK_URL: ${{ inputs.callback_webhook_url }}
+          TITLE: ${{ inputs.title }}
+          DESCRIPTION: ${{ inputs.description }}
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          curl -fsSL -X POST "$CALLBACK_URL" \
+            -F "job_id=$JOB_ID" \
+            -F "title=$TITLE" \
+            -F "description=$DESCRIPTION" \
+            -F "data=@output/final_ad.mp4;type=video/mp4"
