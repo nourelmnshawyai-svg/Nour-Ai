@@ -30,7 +30,6 @@ EN_FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 OFFICIAL_WHATSAPP = "01125224244"
 BRAND_LABEL = "نيوورلد للاستثمار العقاري"
 
-# إعدادات صوت بشرية طبيعية بدون أي تشويه أو تبطيء صناعي
 VOICE_PROFILES = {
     "male_deep_promo": {"gender": "male", "tone": "natural", "style": "promo", "edge_voice": "ar-EG-ShakirNeural", "rate": "+2%", "pitch": "+0Hz"},
     "male_news_sharp": {"gender": "male", "tone": "sharp", "style": "promo", "edge_voice": "ar-EG-ShakirNeural", "rate": "+5%", "pitch": "+2Hz"},
@@ -61,7 +60,6 @@ def _shape_arabic_segment(seg: str) -> str:
         return seg
 
 def _split_script_runs(line: str) -> list:
-    # ترتيب اتجاه السطر للرسم من اليسار لليمين ثم تقسيم المقاطع العربية والإنجليزية/الأرقام
     visual_line = _shape_arabic_segment(line) if _is_arabic_text(line) else line
     runs = []
     cur = ""
@@ -84,13 +82,24 @@ def _split_script_runs(line: str) -> list:
         runs.append((cur, bool(cur_is_ar)))
     return runs
 
-def sanitize_phone(text: str, phone: str = OFFICIAL_WHATSAPP) -> str:
+def clean_n8n_script_and_brand(text: str, phone: str = OFFICIAL_WHATSAPP) -> str:
     if not text:
         return text
     cleaned = text
+    # حذف أوامر التوجيه الصوتية الإنجليزية التي يرسلها n8n داخل النص
+    cleaned = re.sub(r'(?i)\bsay\s+in\s+egyptian\s+arabic[^:\n]*:\s*', '', cleaned)
+    cleaned = re.sub(r'(?i)\b(energetic|friendly|warm|professional)\s+advertising\s+tone\s*:?\s*', '', cleaned)
+    cleaned = re.sub(r'\[[^\]]+\]', '', cleaned)
+    # إصلاح أخطاء الكتابة الشائعة واستبدال اسم الشركة والرقم الرسمي
+    cleaned = re.sub(r'(\d+)\s*g\b', r'\1', cleaned)
+    cleaned = cleaned.replace("فرصة للتسويق العقاري", BRAND_LABEL)
+    cleaned = cleaned.replace("مراسلة فرصة لتسويق العقارات", BRAND_LABEL)
     for bad in ["01125222444", "+201125222444", "01125224244", "+201000000000", "201000000000", "01000000000"]:
         cleaned = cleaned.replace(bad, phone)
-    return cleaned
+    return re.sub(r'\s+', ' ', cleaned).strip()
+
+def sanitize_phone(text: str, phone: str = OFFICIAL_WHATSAPP) -> str:
+    return clean_n8n_script_and_brand(text, phone)
 
 def _measure_mixed_line(draw: ImageDraw.ImageDraw, line: str, ar_font, en_font) -> tuple:
     runs = _split_script_runs(line)
@@ -108,7 +117,7 @@ def _measure_mixed_line(draw: ImageDraw.ImageDraw, line: str, ar_font, en_font) 
             max_h = h
     return measured, total_w, max_h
 
-def _wrap_text_lines(draw: ImageDraw.ImageDraw, text: str, font_size: int, scale: float, max_width: int = 900) -> list:
+def _wrap_text_lines(draw: ImageDraw.ImageDraw, text: str, font_size: int, scale: float, max_width: int = 880) -> list:
     ar_font, en_font = get_fonts(max(16, int(font_size * scale)))
     words = text.split()
     if not words:
@@ -135,7 +144,7 @@ def draw_mixed_text(
     size: int,
     fill: tuple,
     scale: float = 1.0,
-    max_width: int = 900,
+    max_width: int = 880,
     line_spacing: int = 16,
     stroke_fill: tuple = (0, 0, 0, 235),
     stroke_width: int = 3,
@@ -185,7 +194,8 @@ def get_audio_duration(path: Path) -> float:
 
 def synthesize_voiceover(text: str, profile_key: str, out_mp3: Path, out_timings: Path):
     profile = VOICE_PROFILES.get(profile_key, VOICE_PROFILES["male_deep_promo"])
-    words = [w for w in text.split() if w.strip()]
+    clean_text = clean_n8n_script_and_brand(text)
+    words = [w for w in clean_text.split() if w.strip()]
     generated = False
 
     try:
@@ -194,7 +204,7 @@ def synthesize_voiceover(text: str, profile_key: str, out_mp3: Path, out_timings
 
         async def _run():
             communicate = edge_tts.Communicate(
-                text=text,
+                text=clean_text,
                 voice=profile["edge_voice"],
                 rate=profile["rate"],
                 pitch=profile["pitch"],
@@ -231,6 +241,30 @@ def synthesize_voiceover(text: str, profile_key: str, out_mp3: Path, out_timings
         events = [{"word": w, "start": i * step, "end": (i + 1) * step} for i, w in enumerate(words)]
         out_timings.write_text(json.dumps(events, ensure_ascii=False), encoding="utf-8")
 
+def find_project_images(job_id: str) -> list:
+    valid_exts = {".jpg", ".jpeg", ".png", ".webp"}
+    assets_dir = Path(f"ad_media/{job_id}")
+    if assets_dir.exists() and assets_dir.is_dir():
+        imgs = sorted([
+            p for p in assets_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in valid_exts and not p.name.startswith("logo")
+        ])
+        if imgs:
+            return imgs
+
+    # في حالة عدم وجود صور في المجلد المطلوب، جلب أحدث مجلد صور مشروع متاح في ad_media
+    media_root = Path("ad_media")
+    if media_root.exists() and media_root.is_dir():
+        subdirs = sorted([d for d in media_root.iterdir() if d.is_dir()], key=lambda d: d.name, reverse=True)
+        for d in subdirs:
+            imgs = sorted([
+                p for p in d.iterdir()
+                if p.is_file() and p.suffix.lower() in valid_exts and not p.name.startswith("logo")
+            ])
+            if imgs:
+                return imgs
+    return []
+
 def generate_fallback_backgrounds(target_dir: Path, count: int = 4) -> list:
     target_dir.mkdir(parents=True, exist_ok=True)
     palettes = [
@@ -258,7 +292,6 @@ def generate_fallback_backgrounds(target_dir: Path, count: int = 4) -> list:
 
 def prepare_vertical_canvas_with_blurred_bg(base_img: Path) -> Image.Image:
     im = Image.open(base_img).convert("RGB")
-    # قص خفيف لآخر 6% من أسفل الصورة لإزالة أي أرقام تليفون أو علامات مائية قديمة
     im = im.crop((0, 0, im.width, int(im.height * 0.94)))
     target_ratio = W / H
     src_ratio = im.width / max(1, im.height)
@@ -290,9 +323,9 @@ def prepare_vertical_canvas_with_blurred_bg(base_img: Path) -> Image.Image:
     return bg
 
 def pick_caption_color(phrase: str, alpha: int) -> tuple:
-    if any(k in phrase for k in ["واتساب", "011", "تواصل", "احجز", "كلمنا", "ابعتلنا"]):
+    if any(k in phrase for k in ["واتساب", "011", "تواصل", "احجز", "كلمنا", "ابعتلنا", "سجل"]):
         return (34, 197, 94, alpha)
-    if any(ch.isdigit() for ch in phrase) or any(k in phrase for k in ["مقدم", "تقسيط", "سنين", "سنوات", "متر", "خصم", "سعر", "قسط"]):
+    if any(ch.isdigit() for ch in phrase) or any(k in phrase for k in ["مقدم", "تقسيط", "سنين", "سنوات", "متر", "خصم", "سعر", "قسط", "ألف"]):
         return (250, 204, 21, alpha)
     return (255, 255, 255, alpha)
 
@@ -308,6 +341,9 @@ def build_kinetic_scene(base_img: Path, phrases: list, timings: list, duration: 
 
     n_phrases = max(1, len(phrases))
     seg_dur = duration / n_phrases
+    clean_badge = clean_n8n_script_and_brand(badge_text)
+    if not clean_badge or "http" in clean_badge.lower() or len(clean_badge) > 42:
+        clean_badge = f"{BRAND_LABEL} | {OFFICIAL_WHATSAPP}"
 
     for f_idx in range(total_frames):
         t = f_idx / FPS
@@ -324,35 +360,34 @@ def build_kinetic_scene(base_img: Path, phrases: list, timings: list, duration: 
         phrase = phrases[p_idx]
 
         alpha = 1.0
-        if local_t < 0.20:
-            alpha = local_t / 0.20
-        elif local_t > seg_dur - 0.20:
-            alpha = max(0.0, (seg_dur - local_t) / 0.20)
+        if local_t < 0.18:
+            alpha = local_t / 0.18
+        elif local_t > seg_dur - 0.18:
+            alpha = max(0.0, (seg_dur - local_t) / 0.18)
 
-        pop_progress = min(1.0, local_t / 0.28)
-        pop_scale = 0.88 + 0.15 * math.sin(pop_progress * (math.pi * 0.65))
+        pop_progress = min(1.0, local_t / 0.25)
+        pop_scale = 0.90 + 0.12 * math.sin(pop_progress * (math.pi * 0.65))
         offset_x = 0
         if motion_type == "slide_left":
-            offset_x = int((1.0 - min(1.0, local_t / 0.40)) * 220)
+            offset_x = int((1.0 - min(1.0, local_t / 0.35)) * 180)
         elif motion_type == "slide_right":
-            offset_x = int(-(1.0 - min(1.0, local_t / 0.40)) * 220)
+            offset_x = int(-(1.0 - min(1.0, local_t / 0.35)) * 180)
 
         overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         odraw = ImageDraw.Draw(overlay)
 
-        if badge_text:
-            odraw.rounded_rectangle([140, 88, W - 140, 158], radius=32, fill=(14, 17, 22, 200), outline=(250, 204, 21, 220), width=3)
-            draw_mixed_text(odraw, (W // 2, 123), badge_text, size=32, fill=(250, 204, 21, 255), stroke_width=2)
+        odraw.rounded_rectangle([90, 82, W - 90, 156], radius=32, fill=(14, 17, 22, 215), outline=(250, 204, 21, 230), width=3)
+        draw_mixed_text(odraw, (W // 2, 119), clean_badge, size=28, fill=(250, 204, 21, 255), max_width=840, stroke_width=2)
 
-        box_a = int(195 * alpha)
+        box_a = int(205 * alpha)
         odraw.rounded_rectangle(
-            [68 + offset_x, H - 380, W - 68 + offset_x, H - 165],
-            radius=28, fill=(12, 15, 20, box_a), outline=(250, 204, 21, int(230 * alpha)), width=3
+            [68 + offset_x, H - 390, W - 68 + offset_x, H - 155],
+            radius=28, fill=(12, 15, 20, box_a), outline=(250, 204, 21, int(235 * alpha)), width=3
         )
         caption_fill = pick_caption_color(phrase, int(255 * alpha))
         draw_mixed_text(
-            odraw, (W // 2 + offset_x, H - 272), phrase, size=44,
-            fill=caption_fill, scale=pop_scale, stroke_width=3
+            odraw, (W // 2 + offset_x, H - 272), phrase, size=42,
+            fill=caption_fill, scale=pop_scale, max_width=880, stroke_width=3
         )
 
         active_word = ""
@@ -361,7 +396,7 @@ def build_kinetic_scene(base_img: Path, phrases: list, timings: list, duration: 
                 active_word = ev.get("word", "")
                 break
         if active_word:
-            draw_mixed_text(odraw, (W // 2, 235), active_word, size=56, fill=(250, 204, 21, 245), scale=1.04, stroke_width=4)
+            draw_mixed_text(odraw, (W // 2, 235), active_word, size=54, fill=(250, 204, 21, 245), scale=1.04, max_width=880, stroke_width=4)
 
         frame = Image.alpha_composite(frame, overlay).convert("RGB")
         frame.save(frames_dir / f"f_{f_idx:05d}.jpg", quality=90)
@@ -404,9 +439,9 @@ def build_sequential_outro(project_name: str, contacts: list, logo_path: Path, o
             ImageDraw.Draw(mask).ellipse([0, 0, 230, 230], fill=255)
             img.paste(logo, (W // 2 - 115, 210), mask)
 
-        draw_mixed_text(draw, (W // 2, 510), project_name, size=60, fill=(255, 255, 255, 255))
-        draw_mixed_text(draw, (W // 2, 600), BRAND_LABEL, size=44, fill=(250, 204, 21, 255))
-        draw_mixed_text(draw, (W // 2, 680), "تواصل معنا الآن عبر واتساب", size=38, fill=(34, 197, 94, 255))
+        draw_mixed_text(draw, (W // 2, 510), project_name, size=58, fill=(255, 255, 255, 255), max_width=900)
+        draw_mixed_text(draw, (W // 2, 600), BRAND_LABEL, size=42, fill=(250, 204, 21, 255), max_width=900)
+        draw_mixed_text(draw, (W // 2, 680), "تواصل معنا الآن عبر واتساب", size=38, fill=(34, 197, 94, 255), max_width=900)
 
         card = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         cdraw = ImageDraw.Draw(card)
@@ -418,7 +453,7 @@ def build_sequential_outro(project_name: str, contacts: list, logo_path: Path, o
             slide_y = int((1.0 - alpha) * 90)
             cy = 880 + idx * 245 + slide_y
             ctype = item.get("type", "whatsapp")
-            val = sanitize_phone(str(item.get("value", OFFICIAL_WHATSAPP)))
+            val = clean_n8n_script_and_brand(str(item.get("value", OFFICIAL_WHATSAPP)))
             border_col = (34, 197, 94, int(255 * alpha)) if ctype == "whatsapp" else (250, 204, 21, int(255 * alpha))
 
             cdraw.rounded_rectangle(
@@ -426,8 +461,8 @@ def build_sequential_outro(project_name: str, contacts: list, logo_path: Path, o
                 radius=34, fill=(22, 28, 38, int(245 * alpha)), outline=border_col, width=4
             )
             draw_social_icon(cdraw, ctype, 195, cy, r=52)
-            draw_mixed_text(cdraw, (W // 2 + 65, cy - 26), ctype.upper(), size=30, fill=(250, 204, 21, int(255 * alpha)))
-            draw_mixed_text(cdraw, (W // 2 + 65, cy + 28), val, size=40, fill=(255, 255, 255, int(255 * alpha)))
+            draw_mixed_text(cdraw, (W // 2 + 65, cy - 26), ctype.upper(), size=30, fill=(250, 204, 21, int(255 * alpha)), max_width=640)
+            draw_mixed_text(cdraw, (W // 2 + 65, cy + 28), val, size=38, fill=(255, 255, 255, int(255 * alpha)), max_width=640)
 
         img = Image.alpha_composite(img, card).convert("RGB")
         img.save(frames_dir / f"o_{f_idx:05d}.jpg", quality=90)
@@ -465,7 +500,7 @@ def main():
     if args.voice_profile not in VOICE_PROFILES:
         args.voice_profile = "male_deep_promo"
 
-    official_phone = sanitize_phone(args.whatsapp.strip() or OFFICIAL_WHATSAPP, OFFICIAL_WHATSAPP)
+    official_phone = clean_n8n_script_and_brand(args.whatsapp.strip() or OFFICIAL_WHATSAPP, OFFICIAL_WHATSAPP)
 
     try:
         raw_contacts = json.loads(args.contacts) if args.contacts else []
@@ -474,8 +509,7 @@ def main():
     except Exception:
         raw_contacts = []
 
-    # تصفية أي بيانات وهمية وتثبيت رقم الواتساب الرسمي واسم الشركة فقط
-    placeholder_tokens = ["yourpage", "yourchannel", "example.com", "1000000000"]
+    placeholder_tokens = ["yourpage", "yourchannel", "example.com", "1000000000", "فرصة"]
     cleaned_contacts = [{"type": "whatsapp", "value": official_phone}]
     for c in raw_contacts:
         if not isinstance(c, dict):
@@ -484,7 +518,7 @@ def main():
         val = str(c.get("value", "")).strip()
         if not val or ctype == "whatsapp" or any(tok in val.lower() for tok in placeholder_tokens):
             continue
-        cleaned_contacts.append({"type": ctype or "web", "value": sanitize_phone(val, official_phone)})
+        cleaned_contacts.append({"type": ctype or "web", "value": clean_n8n_script_and_brand(val, official_phone)})
 
     if len(cleaned_contacts) == 1:
         cleaned_contacts.append({"type": "facebook", "value": BRAND_LABEL})
@@ -495,15 +529,7 @@ def main():
     work_dir.mkdir(exist_ok=True)
     out_dir.mkdir(exist_ok=True)
 
-    valid_exts = {".jpg", ".jpeg", ".png", ".webp"}
-    if assets_dir.exists() and assets_dir.is_dir():
-        raw_imgs = sorted([
-            p for p in assets_dir.iterdir()
-            if p.is_file() and p.suffix.lower() in valid_exts and not p.name.startswith("logo")
-        ])
-    else:
-        raw_imgs = generate_fallback_backgrounds(assets_dir, count=4)
-
+    raw_imgs = find_project_images(args.job_id)
     if not raw_imgs:
         raw_imgs = generate_fallback_backgrounds(work_dir / "fallback_media", count=4)
 
@@ -514,16 +540,22 @@ def main():
         except Exception:
             custom_vo_text = ""
 
-    # سكريبت بالعامية المصرية الطبيعية بأسلوب سيلز عقارات محترف
-    desc_line = args.description.strip() or "واجهات مودرن، ومساحات تجارية، وعيادات طبية، ومكاتب إدارية في أميز موقع استثماري."
-    price_line = args.price_line.strip() or "بمقدم 10% بس، وقسط الباقي براحتك لحد 8 سنين من غير فوايد."
+    desc_line = clean_n8n_script_and_brand(args.description.strip(), official_phone) or "واجهات مودرن، ومساحات تجارية، وعيادات طبية، ومكاتب إدارية في أميز موقع استثماري."
+    price_line = clean_n8n_script_and_brand(args.price_line.strip(), official_phone) or "بمقدم 10% بس، وقسط الباقي براحتك لحد 8 سنين من غير فوايد."
 
     if custom_vo_text:
-        clean_full = sanitize_phone(custom_vo_text, official_phone)
-        parts = [s.strip() for s in re.split(r'[.!؟\n]+', clean_full) if s.strip()]
-        n_scenes = max(3, min(6, args.scenes_count or 4))
-        chunk_size = max(1, math.ceil(len(parts) / n_scenes))
-        scripts = [". ".join(parts[i:i + chunk_size]) + "." for i in range(0, len(parts), chunk_size)]
+        # تقسيم حسب الفقرات أو الجمل بعد تنظيف أوامر التوجيه الإنجليزية
+        raw_blocks = [b.strip() for b in re.split(r'\n+', custom_vo_text) if b.strip()]
+        cleaned_blocks = [clean_n8n_script_and_brand(b, official_phone) for b in raw_blocks]
+        cleaned_blocks = [b for b in cleaned_blocks if b]
+        if len(cleaned_blocks) >= 2:
+            scripts = cleaned_blocks
+        else:
+            full_clean = " ".join(cleaned_blocks)
+            parts = [s.strip() for s in re.split(r'[.!؟]+', full_clean) if s.strip()]
+            n_scenes = max(3, min(6, args.scenes_count or 4))
+            chunk_size = max(1, math.ceil(len(parts) / n_scenes))
+            scripts = [". ".join(parts[i:i + chunk_size]) + "." for i in range(0, len(parts), chunk_size)]
     else:
         scripts = [
             f"لو بتدور على استثمار مضمون بعائد حقيقي! يبقى لازم تشوف مشروع {args.project}. موقع حيوي وتصميم عالمي يشد أي عميل.",
@@ -532,7 +564,7 @@ def main():
             f"ما تضيعش الفرصة، والحق احجز وحدتك دلوقتي مع {BRAND_LABEL}. كلمنا أو ابعتلنا واتساب على {official_phone}."
         ]
 
-    scripts = [sanitize_phone(s, official_phone) for s in scripts]
+    scripts = [clean_n8n_script_and_brand(s, official_phone) for s in scripts if clean_n8n_script_and_brand(s, official_phone)]
     motions = ["zoom_in", "slide_left", "slide_right", "zoom_in"]
 
     outro_enabled = str(args.outro_card).lower() != "false"
@@ -574,7 +606,7 @@ def main():
         outro_vo_mp3 = work_dir / "vo_outro.mp3"
         outro_vo_json = work_dir / "vo_outro.json"
         synthesize_voiceover(
-            f"مستني إيه؟ ابعتلنا دلوقتي على واتساب على رقم {official_phone}، واحجز وحدتك في {args.project} مع {BRAND_LABEL}.",
+            f"مستني إيه؟ ابعتلنا دلوقتي على واتساب على رقم {official_phone}، واحجز وحدتك مع {BRAND_LABEL}.",
             args.voice_profile,
             outro_vo_mp3,
             outro_vo_json,
